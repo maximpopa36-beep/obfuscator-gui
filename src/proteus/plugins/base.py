@@ -77,6 +77,13 @@ class Obfuscator(ABC):
 
         return {}
 
+    def close(self) -> None:
+        """Release backend resources (subprocesses, temporary files, ...).
+
+        The pipeline calls this once per build, on success or failure.  The
+        default implementation does nothing.
+        """
+
 
 class UnsupportedPlugin(Obfuscator):
     """A registered placeholder for a language whose backend is not ready."""

@@ -99,6 +99,11 @@ class ObfuscationPipeline:
             # retry from assigning different names to already emitted files.
             self._save_mapping(mapping)
             raise
+        finally:
+            try:
+                plugin.close()
+            except Exception:  # pragma: no cover - defensive cleanup
+                self.logger.warning("plugin cleanup failed", exc_info=True)
 
         return PipelineResult(
             files=tuple(results),

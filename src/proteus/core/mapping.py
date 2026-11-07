@@ -15,12 +15,37 @@ import keyword
 import os
 import tempfile
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from .errors import MappingError
 
 _SEP = "\x1f"
 _VERSION = 1
+
+
+def mapping_entries(
+    payload: Mapping[str, Any],
+) -> list[tuple[str, str, str, str, str]]:
+    """Flatten a persisted mapping payload into display/export rows.
+
+    The key format is ``language <SEP> namespace <SEP> kind <SEP> original``.
+    Returning a list keeps the GUI and report writers independent of the private
+    on-disk key encoding.
+    """
+
+    names = payload.get("names")
+    if not isinstance(names, Mapping):
+        raise MappingError("mapping has no names table")
+    entries: list[tuple[str, str, str, str, str]] = []
+    for key, generated in names.items():
+        if not isinstance(key, str) or not isinstance(generated, str):
+            raise MappingError("mapping names table must contain string pairs")
+        parts = key.split(_SEP)
+        if len(parts) != 4:
+            raise MappingError(f"malformed mapping key: {key!r}")
+        language, namespace, kind, original = parts
+        entries.append((language, namespace, kind, original, generated))
+    return sorted(entries, key=lambda item: (item[0], item[1], item[3]))
 
 
 class NameMapping:

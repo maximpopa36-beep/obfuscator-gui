@@ -14,7 +14,7 @@ from proteus.core.errors import (
     UnsupportedLanguageError,
     UnsupportedPassError,
 )
-from proteus.core.mapping import NameMapping
+from proteus.core.mapping import NameMapping, mapping_entries
 from proteus.core.pipeline import ObfuscationPipeline
 from proteus.core.registry import default_registry
 
@@ -75,6 +75,17 @@ class MappingTests(unittest.TestCase):
                     reserved={generated},
                 )
 
+    def test_mapping_entries_are_flattened_for_display(self) -> None:
+        mapping = NameMapping("seed")
+        generated = mapping.mangle(
+            language="python", namespace="mod", original="value", kind="local"
+        )
+        entries = mapping_entries(mapping.as_dict())
+        self.assertEqual(entries, [("python", "mod", "local", "value", generated)])
+
+        with self.assertRaises(MappingError):
+            mapping_entries({"version": 1, "seed": "seed"})
+
 
 class ConfigTests(unittest.TestCase):
     def test_loads_relative_paths_and_plugin_options(self) -> None:
@@ -108,6 +119,20 @@ module_symbols = true
             self.assertEqual(config.passes, ("rename", "strings"))
             self.assertFalse(config.validation.compile)
             self.assertEqual(config.plugin_options["rename"]["module_symbols"], True)
+
+    def test_accepts_utf8_bom_from_windows_editors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            config_path = root / "proteus.toml"
+            body = (
+                '[project]\ninput = "src"\noutput = "dist"\n'
+                'language = "python"\nseed = "bom-seed"\n'
+            )
+            config_path.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+            config = Config.load(config_path)
+            self.assertEqual(config.input, (root / "src").resolve())
+            self.assertEqual(config.seed, "bom-seed")
 
 
 class PipelineTests(unittest.TestCase):

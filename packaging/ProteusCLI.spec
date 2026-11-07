@@ -6,6 +6,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(SPECPATH).parent
 SRC = PROJECT_ROOT / "src"
 BRIDGE = PROJECT_ROOT / "bridge"
+NODE = PROJECT_ROOT / "packaging" / "vendor" / "node"
 
 hiddenimports = [
     "proteus.cli",
@@ -15,11 +16,17 @@ hiddenimports = [
     "proteus.plugins.csharp.plugin",
 ]
 
+datas = []
+if BRIDGE.is_dir():
+    datas.append((str(BRIDGE), "bridge"))
+if NODE.is_dir():
+    datas.append((str(NODE), "node"))
+
 a = Analysis(
     [str(PROJECT_ROOT / "packaging" / "cli_entry.py")],
     pathex=[str(SRC)],
     binaries=[],
-    datas=[(str(BRIDGE), "bridge")] if BRIDGE.is_dir() else [],
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

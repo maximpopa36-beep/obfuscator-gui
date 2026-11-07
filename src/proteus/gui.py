@@ -11,11 +11,14 @@ course required; ``proteus gui`` reports a clear error on headless machines.
 
 from __future__ import annotations
 
+import csv
 import difflib
 import json
 import logging
+import os
 import queue
 import secrets
+import subprocess
 import sys
 import threading
 import traceback
@@ -26,6 +29,7 @@ from typing import Any, Mapping
 
 from .core.config import Config, ValidationConfig
 from .core.errors import ConfigError, ProteusError
+from .core.mapping import mapping_entries
 from .core.modes import ModePreset, get_mode, mode_names
 from .core.pipeline import ObfuscationPipeline
 from .core.registry import PluginDescription, default_registry
@@ -39,6 +43,14 @@ PASS_LABELS = {
 }
 RECENT_LIMIT = 10
 PROFILE_VERSION = 1
+
+BG = "#eef2f7"
+CARD = "#ffffff"
+TEXT = "#172033"
+MUTED = "#667085"
+ACCENT = "#2563eb"
+ACCENT_ACTIVE = "#1d4ed8"
+BORDER = "#d7dee8"
 
 
 class _QueueHandler(logging.Handler):
@@ -71,6 +83,7 @@ class ProteusGUI:
         self._active_config: Config | None = None
         self._widgets_to_lock: list[tk.Widget] = []
         self._previews: dict[str, tuple[Path, str]] = {}
+        self._last_mapping_path: Path | None = None
         self._state_path = Path.home() / ".proteus" / "gui.json"
         self._state = self._load_state()
 
@@ -129,158 +142,362 @@ class ProteusGUI:
 
     # --------------------------------------------------------------------- UI
 
+    def _configure_theme(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:  # pragma: no cover - depends on the Tk build
+            pass
+        style.configure("TFrame", background=BG)
+        style.configure("Card.TFrame", background=CARD)
+        style.configure("TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 10))
+        style.configure(
+            "Card.TLabel", background=CARD, foreground=TEXT, font=("Segoe UI", 10)
+        )
+        style.configure(
+            "Field.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9)
+        )
+        style.configure(
+            "Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9)
+        )
+        style.configure(
+            "Subtitle.TLabel",
+            background=BG,
+            foreground=MUTED,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Section.TLabel",
+            background=CARD,
+            foreground=TEXT,
+            font=("Segoe UI Semibold", 11),
+        )
+        style.configure(
+            "Accent.TButton",
+            background=ACCENT,
+            foreground="#ffffff",
+            padding=(14, 9),
+            borderwidth=0,
+            focusthickness=0,
+            font=("Segoe UI Semibold", 10),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", ACCENT_ACTIVE), ("disabled", "#94a3b8")],
+            foreground=[("disabled", "#f8fafc")],
+        )
+        style.configure(
+            "Ghost.TButton",
+            background=CARD,
+            foreground=TEXT,
+            padding=(9, 6),
+            borderwidth=1,
+        )
+        style.map("Ghost.TButton", background=[("active", "#eef2f7")])
+        style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
+        style.configure("TEntry", padding=5)
+        style.configure("TCombobox", padding=4)
+        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            padding=(16, 8),
+            background="#e4e9f0",
+            foreground=MUTED,
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", CARD)],
+            foreground=[("selected", ACCENT)],
+        )
+        style.configure("TLabelframe", background=BG, bordercolor=BORDER)
+        style.configure(
+            "TLabelframe.Label",
+            background=BG,
+            foreground=TEXT,
+            font=("Segoe UI Semibold", 10),
+        )
+
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=10)
-        outer.pack(fill="both", expand=True)
+        self._configure_theme()
+        self.root.configure(background=BG)
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill="both", expand=True, padx=18, pady=16)
+
+        header = tk.Frame(outer, bg=BG)
+        header.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            header, text="Proteus", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 22)
+        ).pack(side="left")
+        tk.Label(
+            header,
+            text="source obfuscation pipeline",
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 10),
+        ).pack(side="left", padx=(8, 0), pady=(9, 0))
+        self.status_label = tk.Label(
+            header, textvariable=self.status_var, bg=BG, fg=MUTED, font=("Segoe UI", 10)
+        )
+        self.status_label.pack(side="right", pady=(9, 0))
 
         paned = ttk.Panedwindow(outer, orient="horizontal")
         paned.pack(fill="both", expand=True)
+        sidebar = ttk.Frame(paned, width=360)
+        workspace = ttk.Frame(paned)
+        paned.add(sidebar, weight=0)
+        paned.add(workspace, weight=1)
+        self._build_sidebar(sidebar)
+        self._build_workspace(workspace)
 
-        form = ttk.Frame(paned, padding=(0, 0, 10, 0))
-        right = ttk.Notebook(paned)
-        paned.add(form, weight=3)
-        paned.add(right, weight=2)
-        log_tab = ttk.Frame(right, padding=8)
-        preview_tab = ttk.Frame(right, padding=8)
-        right.add(log_tab, text="Log")
-        right.add(preview_tab, text="Preview / diff")
-        self.right_notebook = right
-        self.preview_tab = preview_tab
-        self._build_form(form)
-        self._build_log(log_tab)
-        self._build_preview(preview_tab)
+    def _build_sidebar(self, parent: ttk.Frame) -> None:
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0, width=360)
+        scroll = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
 
-        status = ttk.Frame(outer)
-        status.pack(fill="x", pady=(8, 0))
-        ttk.Label(status, text="Status:").pack(side="left")
-        self.status_label = ttk.Label(status, textvariable=self.status_var)
-        self.status_label.pack(side="left", padx=(6, 0))
+        inner = tk.Frame(canvas, bg=BG)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(window, width=event.width),
+        )
 
-    def _build_form(self, parent: ttk.Frame) -> None:
+        def scroll_wheel(event: tk.Event[Any]) -> None:
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        def bind_wheel(_event: tk.Event[Any]) -> None:
+            canvas.bind_all("<MouseWheel>", scroll_wheel)
+
+        def unbind_wheel(_event: tk.Event[Any]) -> None:
+            canvas.unbind_all("<MouseWheel>")
+
+        canvas.bind("<Enter>", bind_wheel)
+        canvas.bind("<Leave>", unbind_wheel)
+
+        project = self._card(inner, "Project")
+        self._field_entry(
+            project,
+            "Input file or directory",
+            self.input_var,
+            [("Folder", self._browse_input_dir), ("File", self._browse_input_file)],
+        )
+        self._field_entry(
+            project,
+            "Output directory",
+            self.output_var,
+            [("Browse", self._browse_output)],
+        )
+        language_combo = self._field_combo(
+            project,
+            "Language",
+            self.language_var,
+            sorted(self.descriptions) or ["python"],
+        )
+        language_combo.bind("<<ComboboxSelected>>", self._update_language_info)
+        self.language_info_label = ttk.Label(
+            project,
+            textvariable=self.language_info_var,
+            style="Muted.TLabel",
+            wraplength=300,
+        )
+        self.language_info_label.pack(anchor="w", pady=(0, 8))
+
+        self.mode_combo = self._field_combo(
+            project, "Mode", self.mode_var, list(mode_names())
+        )
+        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
+        self.mode_help = ttk.Label(
+            project, text="", style="Muted.TLabel", wraplength=300
+        )
+        self.mode_help.pack(anchor="w", pady=(0, 2))
+
+        build = self._card(inner, "Build")
+        self._field_entry(
+            build, "Seed", self.seed_var, [("Generate", self._generate_seed)]
+        )
+        self._field_entry(
+            build,
+            "Mapping file",
+            self.mapping_var,
+            [("Browse", self._browse_mapping), ("View", self._show_mapping)],
+        )
+        self.run_button = ttk.Button(
+            build, text="Run build", style="Accent.TButton", command=self._run_clicked
+        )
+        self.run_button.pack(fill="x", pady=(4, 6))
+        self.dry_run_button = ttk.Button(
+            build, text="Dry run", style="Ghost.TButton", command=self._dry_run_clicked
+        )
+        self.dry_run_button.pack(fill="x")
+        ttk.Button(
+            build,
+            text="Open output folder",
+            style="Ghost.TButton",
+            command=self._open_output,
+        ).pack(fill="x", pady=(6, 0))
+        self._widgets_to_lock.extend([self.run_button, self.dry_run_button])
+
+        ttk.Label(
+            inner,
+            text=(
+                "The seed and mapping are build secrets. "
+                "Do not publish them with the output."
+            ),
+            style="Subtitle.TLabel",
+            wraplength=320,
+            justify="left",
+        ).pack(anchor="w", padx=2, pady=(2, 12))
+
+    def _build_workspace(self, parent: ttk.Frame) -> None:
         notebook = ttk.Notebook(parent)
         notebook.pack(fill="both", expand=True)
+        preview_tab = ttk.Frame(notebook, padding=10)
+        log_tab = ttk.Frame(notebook, padding=10)
+        settings_tab = ttk.Frame(notebook, padding=10)
+        notebook.add(preview_tab, text="Preview")
+        notebook.add(log_tab, text="Log")
+        notebook.add(settings_tab, text="Settings")
+        self.right_notebook = notebook
+        self.preview_tab = preview_tab
+        self._build_preview(preview_tab)
+        self._build_log(log_tab)
+        self._build_settings(settings_tab)
 
-        project = ttk.Frame(notebook, padding=12)
-        passes = ttk.Frame(notebook, padding=12)
-        options = ttk.Frame(notebook, padding=12)
-        validation = ttk.Frame(notebook, padding=12)
-        notebook.add(project, text="Project")
+    def _build_settings(self, parent: ttk.Frame) -> None:
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill="both", expand=True)
+        project = ttk.Frame(notebook, padding=14)
+        passes = ttk.Frame(notebook, padding=14)
+        options = ttk.Frame(notebook, padding=14)
+        validation = ttk.Frame(notebook, padding=14)
+        notebook.add(project, text="Config & profiles")
         notebook.add(passes, text="Passes")
         notebook.add(options, text="Options")
         notebook.add(validation, text="Validation")
-
-        self._build_project_tab(project)
+        self._build_settings_project_tab(project)
         self._build_passes_tab(passes)
         self._build_options_tab(options)
         self._build_validation_tab(validation)
 
-    def _build_project_tab(self, tab: ttk.Frame) -> None:
+    def _card(self, parent: tk.Widget, title: str) -> ttk.Frame:
+        outer = tk.Frame(
+            parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        outer.pack(fill="x", pady=(0, 12))
+        body = ttk.Frame(outer, style="Card.TFrame", padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=title, style="Section.TLabel").pack(
+            anchor="w", pady=(0, 10)
+        )
+        return body
+
+    def _field_entry(
+        self,
+        parent: ttk.Frame,
+        label: str,
+        variable: tk.StringVar,
+        buttons: list[tuple[str, Any]],
+    ) -> ttk.Frame:
+        ttk.Label(parent, text=label, style="Field.TLabel").pack(anchor="w")
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(4, 10))
+        ttk.Entry(row, textvariable=variable).pack(
+            side="left", fill="x", expand=True
+        )
+        for text, command in buttons:
+            ttk.Button(
+                row, text=text, style="Ghost.TButton", command=command
+            ).pack(side="left", padx=(4, 0))
+        return row
+
+    def _field_combo(
+        self,
+        parent: ttk.Frame,
+        label: str,
+        variable: tk.StringVar,
+        values: list[str],
+    ) -> ttk.Combobox:
+        ttk.Label(parent, text=label, style="Field.TLabel").pack(anchor="w")
+        combo = ttk.Combobox(
+            parent, textvariable=variable, values=values, state="readonly"
+        )
+        combo.pack(fill="x", pady=(4, 10))
+        return combo
+
+    def _build_settings_project_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(1, weight=1)
 
-        ttk.Label(tab, text="Config file").grid(row=0, column=0, sticky="w", pady=4)
-        config_entry = ttk.Entry(tab, textvariable=self.config_var)
-        config_entry.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(
+            tab,
+            text="Configuration file",
+            font=("Segoe UI Semibold", 11),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(tab, text="Path").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(tab, textvariable=self.config_var).grid(
+            row=1, column=1, sticky="ew", padx=6, pady=4
+        )
         config_buttons = ttk.Frame(tab)
-        config_buttons.grid(row=0, column=2, sticky="w")
-        load_button = ttk.Button(config_buttons, text="Load", command=self._load_config)
+        config_buttons.grid(row=1, column=2, sticky="w")
+        load_button = ttk.Button(
+            config_buttons, text="Load", command=self._load_config
+        )
         load_button.pack(side="left")
-        save_button = ttk.Button(config_buttons, text="Save", command=self._save_config)
+        save_button = ttk.Button(
+            config_buttons, text="Save", command=self._save_config
+        )
         save_button.pack(side="left", padx=(4, 0))
         self._widgets_to_lock.extend([load_button, save_button])
 
-        ttk.Label(tab, text="Input").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(tab, textvariable=self.input_var).grid(
-            row=1, column=1, sticky="ew", padx=6, pady=4
-        )
-        input_buttons = ttk.Frame(tab)
-        input_buttons.grid(row=1, column=2, sticky="w")
-        ttk.Button(input_buttons, text="Folder", command=self._browse_input_dir).pack(
-            side="left"
-        )
-        ttk.Button(input_buttons, text="File", command=self._browse_input_file).pack(
-            side="left", padx=(4, 0)
-        )
-
-        ttk.Label(tab, text="Output").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(tab, textvariable=self.output_var).grid(
-            row=2, column=1, sticky="ew", padx=6, pady=4
-        )
-        ttk.Button(tab, text="Browse", command=self._browse_output).grid(
-            row=2, column=2, sticky="w"
-        )
-
-        ttk.Separator(tab).grid(row=3, column=0, columnspan=3, sticky="ew", pady=10)
-
-        ttk.Label(tab, text="Language").grid(row=4, column=0, sticky="w", pady=4)
-        languages = sorted(self.descriptions) or ["python"]
-        language_combo = ttk.Combobox(
-            tab, textvariable=self.language_var, values=languages, state="readonly"
-        )
-        language_combo.grid(row=4, column=1, sticky="ew", padx=6, pady=4)
-        language_combo.bind("<<ComboboxSelected>>", self._update_language_info)
-
-        self.language_info_label = ttk.Label(
-            tab, textvariable=self.language_info_var, wraplength=520
-        )
-        self.language_info_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 8))
-
-        ttk.Label(tab, text="Mode").grid(row=6, column=0, sticky="w", pady=4)
-        self.mode_combo = ttk.Combobox(
-            tab, textvariable=self.mode_var, values=list(mode_names()), state="readonly"
-        )
-        self.mode_combo.grid(row=6, column=1, sticky="ew", padx=6, pady=4)
-        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
-
-        self.mode_help = ttk.Label(tab, text="", wraplength=520)
-        self.mode_help.grid(row=7, column=0, columnspan=3, sticky="w", pady=(0, 8))
-
-        ttk.Label(tab, text="Seed").grid(row=8, column=0, sticky="w", pady=4)
-        seed_entry = ttk.Entry(tab, textvariable=self.seed_var)
-        seed_entry.grid(row=8, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Button(tab, text="Generate", command=self._generate_seed).grid(
-            row=8, column=2, sticky="w"
-        )
-
-        ttk.Label(tab, text="Mapping").grid(row=9, column=0, sticky="w", pady=4)
-        mapping_entry = ttk.Entry(tab, textvariable=self.mapping_var)
-        mapping_entry.grid(row=9, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Button(tab, text="Browse", command=self._browse_mapping).grid(
-            row=9, column=2, sticky="w"
-        )
-
-        profiles_row = ttk.Frame(tab)
-        profiles_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(12, 0))
-        ttk.Label(profiles_row, text="Profile").pack(side="left")
-        self.profile_combo = ttk.Combobox(
-            profiles_row, textvariable=self.profile_var, state="readonly", width=22
-        )
-        self.profile_combo.pack(side="left", padx=(6, 6))
-        ttk.Button(profiles_row, text="Apply", command=self._apply_profile).pack(
-            side="left"
-        )
-        ttk.Button(profiles_row, text="Save as...", command=self._save_profile).pack(
-            side="left", padx=(4, 0)
-        )
-        ttk.Button(profiles_row, text="Delete", command=self._delete_profile).pack(
-            side="left", padx=(4, 0)
-        )
-
-        recent_row = ttk.Frame(tab)
-        recent_row.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(8, 0))
-        ttk.Label(recent_row, text="Recent config").pack(side="left")
+        ttk.Label(tab, text="Recent config").grid(row=2, column=0, sticky="w", pady=4)
         self.recent_combo = ttk.Combobox(
-            recent_row, textvariable=self.recent_var, state="readonly", width=48
+            tab, textvariable=self.recent_var, state="readonly"
         )
-        self.recent_combo.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.recent_combo.grid(
+            row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=4
+        )
         self.recent_combo.bind("<<ComboboxSelected>>", self._open_recent_config)
 
-        note = (
-            "A mode is a baseline.  Editing passes or options below overrides it. "
-            "The seed and mapping are build secrets: never publish them with the output."
+        ttk.Separator(tab).grid(row=3, column=0, columnspan=3, sticky="ew", pady=12)
+
+        ttk.Label(
+            tab, text="Profiles", font=("Segoe UI Semibold", 11)
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(tab, text="Profile").grid(row=5, column=0, sticky="w", pady=4)
+        self.profile_combo = ttk.Combobox(
+            tab, textvariable=self.profile_var, state="readonly"
         )
-        ttk.Label(tab, text=note, wraplength=560, foreground="#555555").grid(
-            row=12, column=0, columnspan=3, sticky="w", pady=(14, 0)
+        self.profile_combo.grid(
+            row=5, column=1, columnspan=2, sticky="ew", padx=6, pady=4
         )
+        profile_buttons = ttk.Frame(tab)
+        profile_buttons.grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+        ttk.Button(profile_buttons, text="Apply", command=self._apply_profile).pack(
+            side="left"
+        )
+        ttk.Button(
+            profile_buttons, text="Save as...", command=self._save_profile
+        ).pack(side="left", padx=(4, 0))
+        ttk.Button(
+            profile_buttons, text="Delete", command=self._delete_profile
+        ).pack(side="left", padx=(4, 0))
+
+        ttk.Label(
+            tab,
+            text=(
+                "Profiles store the current form settings in ~/.proteus/gui.json. "
+                "They do not contain generated output or the mapping table."
+            ),
+            foreground=MUTED,
+            wraplength=620,
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(14, 0))
 
     def _build_passes_tab(self, tab: ttk.Frame) -> None:
         ttk.Label(
@@ -415,23 +632,20 @@ class ProteusGUI:
 
     def _build_log(self, parent: ttk.Frame) -> None:
         toolbar = ttk.Frame(parent)
-        toolbar.pack(fill="x", pady=(0, 6))
+        toolbar.pack(fill="x", pady=(0, 8))
 
-        self.run_button = ttk.Button(toolbar, text="Run", command=self._run_clicked)
-        self.run_button.pack(side="left")
-        self.dry_run_button = ttk.Button(
-            toolbar, text="Dry run", command=self._dry_run_clicked
-        )
-        self.dry_run_button.pack(side="left", padx=(6, 0))
-        ttk.Button(toolbar, text="Clear log", command=self._clear_log).pack(
-            side="left", padx=(6, 0)
-        )
-        ttk.Button(toolbar, text="Plugins", command=self._show_plugins).pack(
-            side="right"
-        )
-        self._widgets_to_lock.extend([self.run_button, self.dry_run_button])
+        ttk.Button(
+            toolbar, text="Clear log", style="Ghost.TButton", command=self._clear_log
+        ).pack(side="left")
+        ttk.Button(
+            toolbar, text="Mapping viewer", style="Ghost.TButton",
+            command=self._show_mapping,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar, text="Plugins", style="Ghost.TButton", command=self._show_plugins
+        ).pack(side="right")
 
-        frame = ttk.Frame(parent)
+        frame = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         frame.pack(fill="both", expand=True)
         self.log_text = tk.Text(
             frame,
@@ -441,6 +655,9 @@ class ProteusGUI:
             background="#101418",
             foreground="#d6dde6",
             insertbackground="#d6dde6",
+            borderwidth=0,
+            padx=10,
+            pady=8,
         )
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scroll.set)
@@ -877,6 +1094,56 @@ class ProteusGUI:
         if filename:
             self.mapping_var.set(filename)
 
+    def _mapping_source(self) -> Path | None:
+        raw = self.mapping_var.get().strip()
+        if raw:
+            return Path(raw).expanduser()
+        return self._last_mapping_path
+
+    def _show_mapping(self) -> None:
+        path = self._mapping_source()
+        if path is None:
+            messagebox.showinfo(
+                "Mapping viewer",
+                "There is no mapping yet. Run a build or choose a mapping file.",
+            )
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            entries = mapping_entries(payload)
+        except FileNotFoundError:
+            messagebox.showinfo(
+                "Mapping viewer", f"Mapping file not found:\n{path}"
+            )
+            return
+        except (OSError, ValueError, ProteusError) as exc:
+            messagebox.showerror("Cannot read mapping", str(exc))
+            return
+        _MappingWindow(self.root, path, entries)
+
+    def _open_output(self) -> None:
+        raw = self.output_var.get().strip()
+        if not raw:
+            messagebox.showinfo("Output folder", "Choose an output directory first.")
+            return
+        path = Path(raw).expanduser()
+        if not path.is_dir():
+            messagebox.showinfo(
+                "Output folder",
+                f"The output directory does not exist yet:\n{path}\n\n"
+                "Run a build to create it.",
+            )
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError as exc:
+            messagebox.showerror("Cannot open folder", str(exc))
+
     def _load_config(self) -> None:
         filename = filedialog.askopenfilename(
             title="Open Proteus config",
@@ -1130,6 +1397,10 @@ class ProteusGUI:
         self._set_running(False)
         config = self._active_config
         self._collect_previews(result, config)
+        if result.mapping_path is not None:
+            self._last_mapping_path = Path(result.mapping_path)
+            if not self.mapping_var.get().strip():
+                self.mapping_var.set(str(result.mapping_path))
 
         if result.errors:
             self.status_var.set("Finished with errors")
@@ -1206,6 +1477,196 @@ class ProteusGUI:
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
+
+
+class _MappingWindow:
+    """Read-only viewer for a persisted mapping, with JSON/CSV export."""
+
+    _COLUMNS = ("language", "namespace", "kind", "original", "generated")
+    _HEADINGS = {
+        "language": "Language",
+        "kind": "Kind",
+        "namespace": "Namespace",
+        "original": "Original",
+        "generated": "Generated",
+    }
+    _WIDTHS = {
+        "language": 90,
+        "kind": 90,
+        "namespace": 260,
+        "original": 200,
+        "generated": 200,
+    }
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        path: Path,
+        entries: list[tuple[str, str, str, str, str]],
+    ) -> None:
+        self._path = path
+        self._entries = list(entries)
+        self._filter = tk.StringVar()
+
+        self.window = tk.Toplevel(parent)
+        self.window.title(f"Mapping — {path.name}")
+        self.window.geometry("980x600")
+        self.window.minsize(640, 400)
+        self.window.configure(background=BG)
+
+        header = tk.Frame(self.window, bg=BG)
+        header.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(
+            header,
+            text="Identifier mapping",
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI Semibold", 15),
+        ).pack(side="left")
+        tk.Label(
+            header,
+            text=str(path),
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(4, 0))
+
+        toolbar = ttk.Frame(self.window)
+        toolbar.pack(fill="x", padx=16, pady=(0, 8))
+        ttk.Label(toolbar, text="Filter").pack(side="left")
+        search = ttk.Entry(toolbar, textvariable=self._filter)
+        search.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        search.bind("<KeyRelease>", lambda _event: self._populate())
+        ttk.Button(
+            toolbar, text="Export JSON", style="Ghost.TButton",
+            command=self._export_json,
+        ).pack(side="left")
+        ttk.Button(
+            toolbar, text="Export CSV", style="Ghost.TButton",
+            command=self._export_csv,
+        ).pack(side="left", padx=(6, 0))
+
+        body = tk.Frame(
+            self.window, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        body.pack(fill="both", expand=True, padx=16)
+        self._tree = ttk.Treeview(
+            body, columns=self._COLUMNS, show="headings", selectmode="browse"
+        )
+        for column in self._COLUMNS:
+            self._tree.heading(column, text=self._HEADINGS[column])
+            self._tree.column(column, width=self._WIDTHS[column], stretch=True)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self._tree.yview)
+        self._tree.configure(yscrollcommand=scroll.set)
+        self._tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self._tree.bind("<Control-c>", lambda _event: self._copy_selection())
+
+        footer = ttk.Frame(self.window)
+        footer.pack(fill="x", padx=16, pady=(8, 14))
+        self._count = tk.StringVar()
+        ttk.Label(
+            footer, textvariable=self._count, style="Subtitle.TLabel"
+        ).pack(side="left")
+        ttk.Button(
+            footer, text="Copy generated", style="Ghost.TButton",
+            command=self._copy_selection,
+        ).pack(side="right")
+        ttk.Button(
+            footer, text="Close", style="Ghost.TButton", command=self.window.destroy
+        ).pack(side="right", padx=(0, 6))
+
+        self._populate()
+
+    # ------------------------------------------------------------------ rows
+
+    def _populate(self) -> None:
+        needle = self._filter.get().strip().lower()
+        rows = [
+            row
+            for row in self._entries
+            if not needle or any(needle in value.lower() for value in row)
+        ]
+        self._tree.delete(*self._tree.get_children())
+        for row in rows:
+            self._tree.insert("", "end", values=row)
+        self._count.set(
+            f"{len(rows)} of {len(self._entries)} identifier(s)"
+            if needle
+            else f"{len(self._entries)} identifier(s)"
+        )
+
+    def _copy_selection(self) -> str:
+        selection = self._tree.selection()
+        if not selection:
+            return "break"
+        values = self._tree.item(selection[0], "values")
+        if len(values) >= 5:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(str(values[4]))
+        return "break"
+
+    # ---------------------------------------------------------------- exports
+
+    def _export_json(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self.window,
+            title="Export mapping as JSON",
+            defaultextension=".json",
+            initialfile=f"{self._path.stem}.entries.json",
+            filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+        )
+        if not filename:
+            return
+        payload = {
+            "source": str(self._path),
+            "entries": [
+                {
+                    "language": row[0],
+                    "namespace": row[1],
+                    "kind": row[2],
+                    "original": row[3],
+                    "generated": row[4],
+                }
+                for row in self._entries
+            ],
+        }
+        try:
+            Path(filename).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            messagebox.showerror("Cannot export mapping", str(exc), parent=self.window)
+            return
+        messagebox.showinfo(
+            "Mapping exported", f"Saved {len(self._entries)} entries to\n{filename}",
+            parent=self.window,
+        )
+
+    def _export_csv(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self.window,
+            title="Export mapping as CSV",
+            defaultextension=".csv",
+            initialfile=f"{self._path.stem}.entries.csv",
+            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if not filename:
+            return
+        try:
+            # utf-8-sig keeps Excel from mangling non-ASCII identifiers.
+            with open(filename, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["language", "namespace", "kind", "original", "generated"])
+                writer.writerows(self._entries)
+        except OSError as exc:
+            messagebox.showerror("Cannot export mapping", str(exc), parent=self.window)
+            return
+        messagebox.showinfo(
+            "Mapping exported", f"Saved {len(self._entries)} entries to\n{filename}",
+            parent=self.window,
+        )
 
 
 # --------------------------------------------------------------------- helpers

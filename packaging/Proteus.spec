@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for the standalone windowed GUI (dist/Proteus.exe).
 
-The Babel bridge is copied as data so the JavaScript plugin works without a
-source checkout.  Node.js itself is still an external runtime requirement.
+The Babel bridge and, when present, a vendored Node.js runtime are copied as
+data.  Run ``python packaging/bundle_node.py`` first for a fully portable build.
 """
 
 from pathlib import Path
@@ -10,6 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(SPECPATH).parent
 SRC = PROJECT_ROOT / "src"
 BRIDGE = PROJECT_ROOT / "bridge"
+NODE = PROJECT_ROOT / "packaging" / "vendor" / "node"
 
 hiddenimports = [
     "proteus.gui",
@@ -19,11 +20,17 @@ hiddenimports = [
     "proteus.plugins.csharp.plugin",
 ]
 
+datas = []
+if BRIDGE.is_dir():
+    datas.append((str(BRIDGE), "bridge"))
+if NODE.is_dir():
+    datas.append((str(NODE), "node"))
+
 a = Analysis(
     [str(PROJECT_ROOT / "packaging" / "gui_entry.py")],
     pathex=[str(SRC)],
     binaries=[],
-    datas=[(str(BRIDGE), "bridge")] if BRIDGE.is_dir() else [],
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

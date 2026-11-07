@@ -27,12 +27,13 @@ proteus/
 │   └── python.toml                 # example build
 ├── examples/python/input/app.py
 ├── bridge/                         # Node.js/Babel JavaScript backend
-│   ├── obfuscate.js                # stateless JSON bridge
+│   ├── obfuscate.js                # JSON bridge + long-lived --server mode
 │   ├── package.json
 │   └── package-lock.json
 ├── packaging/
 │   ├── gui_entry.py                # PyInstaller entry point
 │   ├── cli_entry.py
+│   ├── bundle_node.py              # copy Node.js into packaging/vendor
 │   ├── Proteus.spec                # windowed GUI -> dist/Proteus.exe
 │   └── ProteusCLI.spec             # console CLI -> dist/ProteusCLI.exe
 ├── src/proteus/
@@ -101,6 +102,9 @@ Config -> Registry -> Obfuscator (language plugin)
 atomic write + mapping.json + optional validation command
 ```
 
+Plugins are closed after each build (`Obfuscator.close()`), so subprocess
+backends do not leak processes when a build succeeds or fails.
+
 ### Determinism
 
 * One master seed is loaded from config or generated with `secrets.token_hex`.
@@ -150,6 +154,9 @@ class Obfuscator(ABC):
 
     def finalize(self, ctx: TransformContext) -> Mapping[str, str]:
         return {}
+
+    def close(self) -> None:
+        """Release subprocesses or temporary resources after a build."""
 ```
 
 Plugins can be discovered in two ways:
@@ -183,9 +190,13 @@ the same pipeline as a console program.
 ```
 
 Node.js is an external runtime requirement **only for JavaScript/TypeScript
-input**.  The executable already contains the bridge and its `node_modules`; it
-looks for `node` on `PATH`.  Set `PROTEUS_BABEL_BRIDGE` to a directory
-containing `obfuscate.js` if you want to override the bundled bridge.
+input**.  The executable already contains the bridge and its `node_modules`.
+When `packaging/vendor/node/node.exe` exists at build time, that runtime is
+embedded too, so the GUI and CLI work on a machine without Node.js.  Resolution
+order is: `PROTEUS_NODE`, the embedded runtime, a `node` directory beside the
+executable, `packaging/vendor/node` in a source checkout, then `PATH`.  Set
+`PROTEUS_BABEL_BRIDGE` to a directory containing `obfuscate.js` if you want to
+override the bundled bridge.
 
 ### 3.2 From source
 
@@ -276,13 +287,20 @@ proteus gui
 proteus-gui
 ```
 
-The window has four configuration tabs (Project, Passes, Options, Validation) and
-a right-hand **Log / Preview** notebook.  It can load and save TOML configs,
-generate a seed, browse input/output paths, and run either a real build or a dry
-run.  Builds request a preview for every file, so the Preview tab can show the
-generated source or a unified diff against the original.  It also supports a
-per-build profile list, a recent-config list, and a string-codec selector
-(`hmac` or `xor`).
+The window is split into a compact left sidebar and a right workspace.  The
+sidebar holds the settings you change on every build: input, output, language,
+mode, seed, mapping path, and the **Run build** / **Dry run** actions.  The
+workspace has three tabs:
+
+* **Preview** — generated source with a unified diff against the original;
+* **Log** — build messages, warnings, and per-file errors;
+* **Settings** — config load/save, profiles, recent configs, pass selection, and
+  per-plugin options (rename, strings, opaque, flatten, validation).
+
+A **Mapping viewer** opens from the sidebar or the Log tab.  It lists every
+`original -> generated` decision, filters across all columns, copies a generated
+name, and exports the table as JSON or Excel-friendly CSV.  The mapping is a
+build secret: exports are for debugging and audits, not for shipping.
 
 Builds execute in a worker thread, so the window stays responsive; log records
 and results are forwarded to the Tk event loop through a queue.  Saved GUI
@@ -298,15 +316,19 @@ PyInstaller is the only packaging dependency:
 
 ```powershell
 python -m pip install pyinstaller
+python packaging/bundle_node.py                      # optional: embed Node.js
 python -m PyInstaller --clean --noconfirm packaging/Proteus.spec
 python -m PyInstaller --clean --noconfirm packaging/ProteusCLI.spec
 ```
 
 The specs copy the whole `bridge/` directory (including `node_modules`) into the
 one-file archive and add hidden imports for every built-in plugin, because the
-registry loads plugins dynamically with `importlib`.  The GUI executable is
+registry loads plugins dynamically with `importlib`.  When
+`packaging/vendor/node/` exists, it is embedded as `node/`; run
+`python packaging/bundle_node.py` to copy the Node.js found on `PATH` (the vendor
+directory is gitignored because the runtime is large).  The GUI executable is
 windowed (`console=False`); the CLI executable keeps a console.  Neither one
-bundles Node.js or the Java/.NET toolchains.
+bundles the Java or .NET toolchains.
 
 ---
 
@@ -465,10 +487,11 @@ the Babel AST, scope analysis, transforms, and printer.
 4. `@babel/generator` prints the code, and the bridge re-parses its own output
    before returning it.
 
-The Python plugin starts the bridge once per file and exchanges one JSON request
-and one JSON response over stdin/stdout.  The bridge is stateless, which keeps a
-failed transform isolated to one file.  Determinism comes from the master seed
-plus the relative filename.
+The Python plugin keeps one bridge process alive for the whole build.  It
+exchanges newline-delimited JSON: one request and one response per file.  Node
+and Babel initialize once, and a transform error is returned for that file
+without killing the process.  If the bridge does crash, the next request starts
+it lazily.  Determinism comes from the master seed plus the relative filename.
 
 Requirements:
 
@@ -478,9 +501,11 @@ npm install
 node obfuscate.js --self-test
 ```
 
-Node.js must be on `PATH`.  The executables bundle the bridge and its installed
-`node_modules`, but not Node itself.  Set `PROTEUS_BABEL_BRIDGE` to override the
-bridge directory (for example when testing a modified bridge).
+Node.js must be on `PATH` or overridable with `PROTEUS_NODE`.  The executables
+bundle the bridge and its installed `node_modules`; they also embed Node itself
+when `packaging/bundle_node.py` ran before the build.  Set
+`PROTEUS_BABEL_BRIDGE` to override the bridge directory (for example when testing
+a modified bridge).
 
 ### Java
 
@@ -551,16 +576,17 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 * f-strings are not encrypted.
 * HMAC-SHA256 and XOR string codecs are reversible obfuscation, not encryption;
   the mapping and seed are build secrets.
-* JavaScript requires Node.js on `PATH`; the Java and C# plugins are explicit
-  placeholders.
+* JavaScript requires Node.js on `PATH` unless the executable was built with
+  `packaging/bundle_node.py`; the Java and C# plugins are explicit placeholders.
 * JavaScript flattening is conservative and applies only to straight-line
   function bodies.
 * Selecting a mode in the GUI resets the pass checkboxes and option fields to the
   preset; it does not merge your previous edits.  The TOML `mode` key is a
   baseline and explicit values still override it.
-* The GUI preview shows generated source and a diff, but there is no build
-  history or undo.  Profiles store form settings, not produced output; review the
-  diff and run the validation command before publishing a build.
+* The GUI preview shows generated source and a diff; the mapping viewer is
+  read-only and exports a snapshot of the current mapping file.  Profiles store
+  form settings, not produced output; review the diff and run the validation
+  command before publishing a build.
 
 ---
 

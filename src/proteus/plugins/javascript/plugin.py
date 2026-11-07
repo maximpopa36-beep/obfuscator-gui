@@ -5,18 +5,21 @@ printer.  Python owns configuration, deterministic seeds, mapping persistence,
 file discovery, and validation.  The two processes exchange one JSON request and
 one JSON response per file.
 
-The bridge is stateless and is started per file.  That costs a Node startup per
-source file but keeps a failed transform isolated; a long-lived JSON-RPC bridge
-is a straightforward future optimization.
+The bridge runs in a long-lived ``--server`` mode: Node and Babel initialize once
+per build, not once per file.  A crashed bridge is restarted lazily, so one bad
+transform cannot poison the rest of the build.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -33,6 +36,7 @@ from ..base import Obfuscator
 
 _TOP_LEVEL = {"rename", "strings", "opaque", "flatten"}
 _BRIDGE_TIMEOUT = 180.0
+_STDERR_LIMIT = 40
 
 
 @dataclass(slots=True)
@@ -41,7 +45,40 @@ class _JSUnit:
     filename: str
 
 
+def _node_name() -> str:
+    return "node.exe" if sys.platform == "win32" else "node"
+
+
+def _bundled_node() -> Path | None:
+    candidates: list[Path] = []
+    configured = os.environ.get("PROTEUS_NODE")
+    if configured:
+        candidates.append(Path(configured).expanduser())
+
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        candidates.append(Path(bundle) / "node" / _node_name())
+    executable_dir = Path(sys.executable).resolve().parent
+    candidates.append(executable_dir / "node" / _node_name())
+    candidates.append(executable_dir / _node_name())
+
+    # Source checkout: src/proteus/plugins/javascript/plugin.py -> project root.
+    here = Path(__file__).resolve()
+    if len(here.parents) > 4:
+        project = here.parents[4]
+        candidates.append(project / "packaging" / "vendor" / "node" / _node_name())
+        candidates.append(project / "node" / _node_name())
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _node_executable() -> str | None:
+    bundled = _bundled_node()
+    if bundled is not None:
+        return str(bundled)
     return shutil.which("node") or shutil.which("node.exe")
 
 
@@ -70,6 +107,151 @@ def _bridge_dir() -> Path | None:
     return None
 
 
+class _BridgeProcess:
+    """A long-lived NDJSON client for ``bridge/obfuscate.js --server``."""
+
+    def __init__(self, node: str, bridge: Path) -> None:
+        self._node = node
+        self._bridge = bridge
+        self._process: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr: deque[str] = deque(maxlen=_STDERR_LIMIT)
+
+    def request(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        with self._lock:
+            self._ensure_started()
+            process = self._process
+            assert process is not None and process.stdin is not None
+            line = json.dumps(payload, ensure_ascii=False)
+            try:
+                process.stdin.write(line + "\n")
+                process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self._terminate()
+                raise TransformError(
+                    f"cannot write to the Babel bridge: {exc}"
+                ) from exc
+
+            try:
+                response_line = self._queue.get(timeout=_BRIDGE_TIMEOUT)
+            except queue.Empty:
+                self._terminate()
+                raise TransformError(
+                    f"Babel bridge timed out after {_BRIDGE_TIMEOUT:.0f}s"
+                ) from None
+
+            if response_line is None:
+                detail = "\n".join(self._stderr).strip()
+                self._terminate()
+                raise TransformError(
+                    "Babel bridge exited unexpectedly"
+                    + (f":\n{detail}" if detail else "")
+                )
+
+            try:
+                response = json.loads(response_line)
+            except json.JSONDecodeError as exc:
+                self._terminate()
+                raise TransformError(
+                    f"Babel bridge returned invalid JSON: {exc}"
+                ) from exc
+            if not isinstance(response, Mapping):
+                self._terminate()
+                raise TransformError("Babel bridge returned a non-object response")
+            if not response.get("ok"):
+                error = response.get("error") or "unknown bridge error"
+                raise TransformError(f"Babel transform failed: {error}")
+            return response
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate()
+
+    def _ensure_started(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self._terminate()
+        flags = 0
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._process = subprocess.Popen(
+                [self._node, str(self._bridge / "obfuscate.js"), "--server"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                creationflags=flags,
+            )
+        except OSError as exc:
+            raise TransformError(f"cannot start the Babel bridge: {exc}") from exc
+        self._queue = queue.Queue()
+        self._stderr.clear()
+        threading.Thread(
+            target=self._read_stdout,
+            args=(self._process, self._queue),
+            daemon=True,
+            name="proteus-babel-out",
+        ).start()
+        threading.Thread(
+            target=self._read_stderr,
+            args=(self._process,),
+            daemon=True,
+            name="proteus-babel-err",
+        ).start()
+
+    def _read_stdout(
+        self, process: subprocess.Popen[str], sink: queue.Queue[str | None]
+    ) -> None:
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                sink.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            sink.put(None)
+
+    def _read_stderr(self, process: subprocess.Popen[str]) -> None:
+        assert process.stderr is not None
+        try:
+            for line in process.stderr:
+                self._stderr.append(line.rstrip())
+        except (OSError, ValueError):
+            pass
+
+    def _terminate(self) -> None:
+        process = self._process
+        self._process = None
+        if process is None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        for stream in (process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+
 class JavaScriptObfuscator(Obfuscator):
     language = "javascript"
     extensions = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
@@ -83,6 +265,7 @@ class JavaScriptObfuscator(Obfuscator):
             raise ConfigError(
                 "[javascript] unknown option table(s): " + ", ".join(sorted(unknown))
             )
+        self._bridge_process: _BridgeProcess | None = None
 
     def check_supported(self) -> None:
         if _node_executable() is None:
@@ -146,6 +329,12 @@ class JavaScriptObfuscator(Obfuscator):
         if not emitted.text.strip():
             raise TransformError("generated JavaScript is empty")
 
+    def close(self) -> None:
+        process = self._bridge_process
+        self._bridge_process = None
+        if process is not None:
+            process.close()
+
     # ----------------------------------------------------------------- helpers
 
     def _record_name(
@@ -177,38 +366,6 @@ class JavaScriptObfuscator(Obfuscator):
             self.check_supported()
             raise UnsupportedLanguageError("JavaScript backend is unavailable")
 
-        try:
-            completed = subprocess.run(
-                [node, str(bridge / "obfuscate.js")],
-                input=json.dumps(payload, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=_BRIDGE_TIMEOUT,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TransformError(
-                f"Babel bridge timed out after {_BRIDGE_TIMEOUT:.0f}s"
-            ) from exc
-        except OSError as exc:
-            raise TransformError(f"cannot start the Babel bridge: {exc}") from exc
-
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()
-            raise TransformError(
-                f"Babel bridge exited with {completed.returncode}"
-                + (f":\n{detail}" if detail else "")
-            )
-        try:
-            response = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise TransformError(
-                f"Babel bridge returned invalid JSON: {exc}"
-            ) from exc
-        if not isinstance(response, Mapping):
-            raise TransformError("Babel bridge returned a non-object response")
-        if not response.get("ok"):
-            error = response.get("error") or "unknown bridge error"
-            raise TransformError(f"Babel transform failed: {error}")
-        return response
+        if self._bridge_process is None:
+            self._bridge_process = _BridgeProcess(node, bridge)
+        return self._bridge_process.request(payload)

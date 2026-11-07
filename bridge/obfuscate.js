@@ -543,9 +543,46 @@ async function selfTest() {
   console.log(result.code);
 }
 
+function errorPayload(error) {
+  return {
+    ok: false,
+    error: error && error.message ? error.message : String(error),
+    stack: error && error.stack ? error.stack : null,
+  };
+}
+
+async function serve() {
+  // One JSON request per line, one JSON response per line.  The Python plugin
+  // keeps this process alive for the whole build, so Node startup and Babel
+  // module initialization happen once instead of once per file.
+  const readline = require("readline");
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+  let chain = Promise.resolve();
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    chain = chain.then(() => {
+      try {
+        const request = JSON.parse(line);
+        const response = transform(request);
+        process.stdout.write(JSON.stringify({ ok: true, ...response }) + "\n");
+      } catch (error) {
+        process.stdout.write(JSON.stringify(errorPayload(error)) + "\n");
+      }
+    });
+  });
+  await new Promise((resolve) => rl.on("close", resolve));
+}
+
 async function main() {
   if (process.argv.includes("--self-test")) {
     await selfTest();
+    return;
+  }
+  if (process.argv.includes("--server")) {
+    await serve();
     return;
   }
   try {
@@ -554,13 +591,7 @@ async function main() {
     const response = transform(request);
     process.stdout.write(JSON.stringify({ ok: true, ...response }));
   } catch (error) {
-    process.stdout.write(
-      JSON.stringify({
-        ok: false,
-        error: error && error.message ? error.message : String(error),
-        stack: error && error.stack ? error.stack : null,
-      })
-    );
+    process.stdout.write(JSON.stringify(errorPayload(error)));
     process.exitCode = 1;
   }
 }

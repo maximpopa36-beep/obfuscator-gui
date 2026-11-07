@@ -43,11 +43,18 @@ class Config:
     def load(cls, path: str | os.PathLike[str]) -> "Config":
         config_path = Path(path).expanduser().resolve()
         try:
-            with config_path.open("rb") as handle:
-                raw = tomllib.load(handle)
+            data = config_path.read_bytes()
         except FileNotFoundError as exc:
             raise ConfigError(f"config file not found: {config_path}") from exc
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+        except OSError as exc:
+            raise ConfigError(f"cannot read {config_path}: {exc}") from exc
+        # Windows editors (Notepad, PowerShell's Set-Content) often prepend a
+        # UTF-8 BOM; tomllib rejects it as part of the first key.
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        try:
+            raw = tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigError(f"cannot parse {config_path}: {exc}") from exc
 
         if not isinstance(raw, dict):
