@@ -10,6 +10,7 @@ NODE = PROJECT_ROOT / "packaging" / "vendor" / "node"
 
 hiddenimports = [
     "proteus.cli",
+    "proteus.gui",
     "proteus.plugins.python.plugin",
     "proteus.plugins.javascript.plugin",
     "proteus.plugins.java.plugin",
