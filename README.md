@@ -1,0 +1,581 @@
+# Proteus
+
+**Modular, multi-language source obfuscation pipeline.**
+
+Proteus is an open-source reference implementation of the *single core + language
+plugins* architecture.  The core never tries to parse every language with one
+grammar.  It owns configuration, deterministic seeds, identifier mappings, file
+discovery, the `parse -> transform -> emit` lifecycle, validation, and atomic
+output.  Each language plugin owns its parser, intermediate representation,
+transforms, printer, and syntax validation.
+
+> **Status: alpha / educational.**  The Python and JavaScript plugins are
+> functional and tested.  Four obfuscation presets, a Tkinter desktop GUI, and
+> standalone Windows executables ship with the core.  Java and C# are registered
+> placeholders that fail with an explicit "not supported" error.  Obfuscation
+> raises the cost of reverse engineering; it is not encryption and does not
+> protect secrets shipped inside a client.
+
+---
+
+## 1. Architecture
+
+```text
+proteus/
+├── pyproject.toml
+├── configs/
+│   └── python.toml                 # example build
+├── examples/python/input/app.py
+├── bridge/                         # Node.js/Babel JavaScript backend
+│   ├── obfuscate.js                # stateless JSON bridge
+│   ├── package.json
+│   └── package-lock.json
+├── packaging/
+│   ├── gui_entry.py                # PyInstaller entry point
+│   ├── cli_entry.py
+│   ├── Proteus.spec                # windowed GUI -> dist/Proteus.exe
+│   └── ProteusCLI.spec             # console CLI -> dist/ProteusCLI.exe
+├── src/proteus/
+│   ├── cli.py                      # obfuscate / plugins / modes / gui
+│   ├── gui.py                      # Tkinter desktop front-end
+│   ├── __main__.py
+│   ├── core/
+│   │   ├── config.py               # TOML -> typed Config (+ TOML writer)
+│   │   ├── context.py              # per-file TransformContext
+│   │   ├── errors.py               # typed error hierarchy
+│   │   ├── mapping.py              # persistent, collision-checked names
+│   │   ├── modes.py                # safe / balanced / aggressive / maximum
+│   │   ├── pipeline.py             # discovery + parse/transform/emit + output
+│   │   ├── registry.py             # built-ins + entry points
+│   │   ├── rng.py                  # HMAC-SHA256 child seeds
+│   │   └── types.py                # SourceUnit / EmittedUnit / results
+│   └── plugins/
+│       ├── base.py                 # Obfuscator ABC + UnsupportedPlugin
+│       ├── python/
+│       │   ├── plugin.py           # integration with the core
+│       │   ├── analysis.py         # lexical scope analysis
+│       │   ├── package.py          # cross-file package index + import rewrite
+│       │   ├── renamer.py          # scope-aware renaming
+│       │   ├── strings.py          # HMAC-SHA256 / XOR + runtime decoder
+│       │   ├── opaque.py           # opaque predicate / dead code
+│       │   ├── flatten.py          # conservative straight-line flattening
+│       │   └── util.py
+│       ├── javascript/plugin.py    # Babel bridge integration
+│       ├── java/plugin.py          # targets .class in a real implementation
+│       └── csharp/plugin.py        # Roslyn/Mono.Cecil placeholder
+└── tests/
+    ├── test_cli.py
+    ├── test_core.py
+    ├── test_modes.py
+    ├── test_package.py
+    ├── test_python_plugin.py
+    ├── test_javascript_plugin.py
+    └── helpers.py
+```
+
+### Why not one universal parser?
+
+A universal parser is a trap: Python's indentation and scoping rules, JavaScript
+ASI and modules, JVM bytecode, and C# expression trees have incompatible
+semantics.  A lowest-common-denominator AST loses exactly the information that
+safe transformations need.  Proteus therefore isolates languages at the plugin
+boundary and shares only language-neutral concerns.
+
+### Pipeline
+
+```text
+config.toml
+    |
+    v
+Config -> Registry -> Obfuscator (language plugin)
+                           |
+  SourceUnit -> parse -----+-----> plugin IR
+                           |
+                           +-----> transform(pass 1..N)
+                           |
+                           +-----> emit -> EmittedUnit
+                           |
+                           +-----> validate (re-parse / compile)
+    |
+    v
+atomic write + mapping.json + optional validation command
+```
+
+### Determinism
+
+* One master seed is loaded from config or generated with `secrets.token_hex`.
+* Every file/pass gets a child stream derived with HMAC-SHA256 of a label, so
+  filesystem iteration order cannot change the output.
+* The mapping file stores `seed` plus every `original -> generated` decision.
+  Re-running with the same mapping and seed is byte-for-byte reproducible.
+* The mapping file is the Rosetta Stone for the build.  Keep it out of the
+  published artifact and restrict access to it.
+
+### Failure model
+
+* Unknown language -> `UnsupportedLanguageError`.
+* Registered but unavailable backend -> `UnsupportedLanguageError` with a reason
+  (the `UnsupportedPlugin` helper implements this).
+* Pass not implemented by a plugin -> `UnsupportedPassError` before any file is
+  written.
+* Parse/transform/emit/validation failures -> typed `ProteusError` subclasses.
+* `fail_fast = false` reports per-file failures and continues; the mapping is
+  still persisted for resumable builds.
+
+---
+
+## 2. Plugin contract
+
+The only interface a language implements is `proteus.plugins.base.Obfuscator`:
+
+```python
+class Obfuscator(ABC):
+    language: ClassVar[str]
+    extensions: ClassVar[tuple[str, ...]]
+    capabilities: ClassVar[frozenset[str]]
+    display_name: ClassVar[str] = ""
+
+    def check_supported(self) -> None: ...
+
+    @abstractmethod
+    def parse(self, unit: SourceUnit, ctx: TransformContext) -> Any: ...
+
+    @abstractmethod
+    def transform(self, tree: Any, unit: SourceUnit, ctx: TransformContext) -> Any: ...
+
+    @abstractmethod
+    def emit(self, tree: Any, unit: SourceUnit, ctx: TransformContext) -> EmittedUnit: ...
+
+    def validate(self, emitted: EmittedUnit, unit: SourceUnit, ctx: TransformContext) -> None: ...
+
+    def finalize(self, ctx: TransformContext) -> Mapping[str, str]:
+        return {}
+```
+
+Plugins can be discovered in two ways:
+
+1. built-in modules listed in `core/registry.py`;
+2. Python package entry points in the `proteus.plugins` group:
+
+```toml
+[project.entry-points."proteus.plugins"]
+ruby = "proteus_ruby.plugin:RubyObfuscator"
+```
+
+A plugin that cannot run must raise `UnsupportedLanguageError` from
+`check_supported()`; it must never silently emit the input unchanged.
+
+---
+
+## 3. Quick start
+
+### 3.1 Standalone Windows executables
+
+`dist\Proteus.exe` is a self-contained windowed application: it bundles the
+Python plugin, Tkinter, and the Babel bridge, so it starts without a source
+checkout, an installed package, or `PYTHONPATH`.  `dist\ProteusCLI.exe` exposes
+the same pipeline as a console program.
+
+```powershell
+.\dist\Proteus.exe
+.\dist\ProteusCLI.exe plugins
+.\dist\ProteusCLI.exe obfuscate -c configs\python.toml
+```
+
+Node.js is an external runtime requirement **only for JavaScript/TypeScript
+input**.  The executable already contains the bridge and its `node_modules`; it
+looks for `node` on `PATH`.  Set `PROTEUS_BABEL_BRIDGE` to a directory
+containing `obfuscate.js` if you want to override the bundled bridge.
+
+### 3.2 From source
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# POSIX:   source .venv/bin/activate
+pip install -e .
+
+proteus plugins
+proteus modes
+proteus obfuscate -c configs/python.toml
+python build/python/app.py
+proteus gui
+```
+
+Without installation, set `PYTHONPATH=src` (PowerShell: `$env:PYTHONPATH="src"`).
+
+Example config:
+
+```toml
+[project]
+input = "../examples/python/input"
+output = "../build/python"
+language = "python"
+# A mode is a baseline; explicit passes/options below override it.
+mode = "aggressive"
+passes = ["flatten", "rename", "opaque", "strings"]
+seed = "replace-me-with-a-real-random-seed"
+mapping = "../build/python-mapping.json"
+overwrite = true
+
+[project.validation]
+compile = true
+command = "python app.py"
+timeout = 30
+
+[python.rename]
+locals = true
+module_symbols = true
+module_variables = false
+preserve = ["main", "self", "cls"]
+preserve_patterns = ["__*__"]
+skip_dynamic_modules = true
+
+[python.strings]
+min_length = 1
+codec = "hmac"
+
+[python.opaque]
+probability = 0.5
+
+[python.flatten]
+min_statements = 3
+```
+
+`input`, `output`, and `mapping` are resolved relative to the config file.
+
+### 3.3 Obfuscation modes
+
+Modes are *baselines*, not locks.  A config can select one preset and still
+override individual passes or plugin options; the GUI starts from a preset and
+lets you edit every field.
+
+| Mode | Passes | Intended use |
+| --- | --- | --- |
+| `safe` | rename, strings | Libraries and dependencies where public names must survive. |
+| `balanced` | rename, opaque, strings | Default application build; module functions/classes keep their names. |
+| `aggressive` | flatten, rename, opaque, strings | Closed single-file app or fully bundled program. |
+| `maximum` | flatten, rename, opaque, strings + module variables | Whole-program build with no external imports by name. |
+
+```bash
+proteus modes
+proteus obfuscate -c configs/python.toml --mode safe
+```
+
+`--mode` on the CLI **forces** the preset and ignores plugin options written in
+the config.  In a TOML file, `[project].mode` only supplies defaults: explicit
+`passes`, `[python.rename]`, `[python.strings]`, and so on win.  The mode name is
+written to the build summary but does not alter determinism; the seed and mapping
+still control every decision.
+
+### 3.4 Desktop GUI
+
+```bash
+proteus gui
+# or, after installation:
+proteus-gui
+```
+
+The window has four configuration tabs (Project, Passes, Options, Validation) and
+a right-hand **Log / Preview** notebook.  It can load and save TOML configs,
+generate a seed, browse input/output paths, and run either a real build or a dry
+run.  Builds request a preview for every file, so the Preview tab can show the
+generated source or a unified diff against the original.  It also supports a
+per-build profile list, a recent-config list, and a string-codec selector
+(`hmac` or `xor`).
+
+Builds execute in a worker thread, so the window stays responsive; log records
+and results are forwarded to the Tk event loop through a queue.  Saved GUI
+configs use absolute paths so they can be loaded from any working directory.
+Profiles, recent configs, and the last form state are stored in
+`~/.proteus/gui.json` as a small JSON document; deleting that file resets the GUI
+state.  On a headless machine the command exits with a clear "graphical display
+required" error instead of crashing.
+
+### 3.5 Building the executables
+
+PyInstaller is the only packaging dependency:
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --clean --noconfirm packaging/Proteus.spec
+python -m PyInstaller --clean --noconfirm packaging/ProteusCLI.spec
+```
+
+The specs copy the whole `bridge/` directory (including `node_modules`) into the
+one-file archive and add hidden imports for every built-in plugin, because the
+registry loads plugins dynamically with `importlib`.  The GUI executable is
+windowed (`console=False`); the CLI executable keeps a console.  Neither one
+bundles Node.js or the Java/.NET toolchains.
+
+---
+
+## 4. Python plugin
+
+Backend: CPython's built-in `ast` module.  No Node, Java, or .NET toolchain is
+required for the Python path.
+
+### 4.1 Identifier renaming
+
+`analysis.py` builds lexical scopes and answers, for every `Name` node, which
+binding it refers to.  `renamer.py` renames bindings only when it can prove the
+change is local:
+
+* function parameters and local variables;
+* nested functions/classes inside a function;
+* module-level functions/classes when `module_symbols = true`;
+* `nonlocal`/`global` declarations are rewritten when their target changed;
+* closures, comprehensions, `except ... as`, walrus expressions, and structural
+  pattern captures are resolved through the same scope chain.
+
+Preserved by default:
+
+* imports and imported names;
+* class attributes and methods (renaming attributes without whole-program
+  attribute analysis would break public APIs and reflection);
+* comprehension target names;
+* `__all__` exports;
+* dunder names and configured exceptions;
+* modules that use `eval`, `exec`, `globals`, `locals`, or `vars`
+  (`skip_dynamic_modules = true`).
+
+Module-level renaming is opt-in.  When the input is a directory, `package.py`
+builds a package index before any file is transformed, pre-allocates module
+symbol names in the shared mapping, and rewrites cross-file imports.  The
+rewriting is deliberately conservative:
+
+* only exact module names that exist inside the input tree are touched;
+* `from mod import name` becomes `from mod import _new as name`, so downstream
+  code keeps the original local binding;
+* `import pkg.mod as alias` and `pkg.mod.name` attribute chains are updated;
+* `from mod import *` disables renaming for the target module;
+* modules using `eval`, `exec`, `globals`, `locals`, or `vars` are not renamed;
+* ambiguous `from pkg import submodule` forms are left alone.
+
+For a library keep `module_symbols = false`; for a bundled application enable
+it.  Exported names in `__all__` are never renamed.
+
+### 4.2 String-constant encryption
+
+Payload strings become calls to a generated per-module decoder.  The default
+`hmac` codec is an HMAC-SHA256 counter-mode stream:
+
+```python
+_string_key = bytes.fromhex("...")
+
+def _0x...(_s, _n):
+    _d = __import__("base64").b64decode(_s)
+    _n = bytes.fromhex(_n)
+    _o = bytearray()
+    for _i in range(0, len(_d), 32):
+        _o.extend(
+            _a ^ _b
+            for _a, _b in zip(
+                _d[_i : _i + 32],
+                __import__("hmac").new(
+                    _string_key,
+                    _n + (_i // 32).to_bytes(4, "big"),
+                    __import__("hashlib").sha256,
+                ).digest(),
+            )
+        )
+    return _o.decode("utf-8", "surrogatepass")
+```
+
+Each string carries an independent 8-byte nonce; the module carries one random
+32-byte key.  Set `codec = "xor"` for the legacy per-string XOR+Base64 format.
+Both codecs are deterministic from the seed and the mapping.  The decoder is
+inserted after the module docstring and `from __future__` imports but before
+executable code.
+
+The pass deliberately leaves protocol strings readable to preserve behaviour:
+
+* module/class/function docstrings;
+* `__all__`, `__slots__`, `__match_args__`, `__annotations__`, `__doc__`;
+* annotations (including string forward references);
+* `match` pattern literals;
+* f-strings (their literal parts are not encrypted in this version);
+* type-helper names such as `TypeVar`, `NewType`, `cast`, `Literal`;
+* keys inside `typing.Literal` / `typing.Annotated`.
+
+Both codecs are **reversible obfuscation, not modern cryptography**.  The key is
+present in the binary.  The plugin boundary makes a real AEAD/ChaCha20 codec a
+local change to `strings.py`.
+
+### 4.3 Opaque predicates / dead code
+
+One module-level random integer is emitted.  Functions selected by
+`probability` receive:
+
+```python
+if _seed * (_seed + 1) % 2 == 0:   # always true for integers
+    pass
+else:
+    _dead = ...                    # never executed
+```
+
+The predicate is runtime-dependent (not a literal `True`), and the dead branch
+contains no side effects.  This is cheap obfuscation, not a cryptographic
+guarantee against a determined analyst.
+
+### 4.4 Control-flow flattening
+
+Enabled only for functions whose bodies are straight-line simple statements.
+A random state variable and a `while True` dispatch chain execute the original
+statements in order.  Functions containing `if`, loops, `try`, `with`,
+`yield`/`await`, `global`/`nonlocal`, imports, or nested definitions are skipped.
+The last block contains an explicit `break`, so it executes exactly once.
+
+This is intentionally conservative.  A production CFG flattener must model
+exception regions, `break`/`continue`, generators, and async suspension points.
+
+### 4.5 Pass order
+
+Recommended:
+
+```toml
+passes = ["flatten", "rename", "opaque", "strings"]
+```
+
+* `flatten` before `rename` lets the renamer include generated state variables in
+  its scope analysis.
+* `opaque` before `strings` keeps the generated decoder out of dead-code
+  injection.
+* `strings` last keeps the decoder's own `"base64"` string unencrypted.
+
+The plugin supports other orders, but the invariants above are easier to reason
+about with the recommended one.
+
+---
+
+## 5. Language backends
+
+### JavaScript / TypeScript (implemented)
+
+The JavaScript plugin is a real backend, not a placeholder.  Python owns
+configuration, seeds, mapping, discovery, and output; `bridge/obfuscate.js` owns
+the Babel AST, scope analysis, transforms, and printer.
+
+1. `@babel/parser` parses `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, and `.tsx` with
+   the matching plugins.
+2. `@babel/traverse` renames bindings through `path.scope.rename`, so references,
+   closures, and shadowing stay correct.  Exported names are preserved.
+3. String encryption, opaque predicates, and straight-line flattening operate on
+   the Babel AST.
+4. `@babel/generator` prints the code, and the bridge re-parses its own output
+   before returning it.
+
+The Python plugin starts the bridge once per file and exchanges one JSON request
+and one JSON response over stdin/stdout.  The bridge is stateless, which keeps a
+failed transform isolated to one file.  Determinism comes from the master seed
+plus the relative filename.
+
+Requirements:
+
+```bash
+cd bridge
+npm install
+node obfuscate.js --self-test
+```
+
+Node.js must be on `PATH`.  The executables bundle the bridge and its installed
+`node_modules`, but not Node itself.  Set `PROTEUS_BABEL_BRIDGE` to override the
+bridge directory (for example when testing a modified bridge).
+
+### Java
+
+Target compiled `.class` files with ASM (or a JVM agent).  Renaming must update
+the constant pool, descriptors, signatures, stack-map frames, and reflection
+metadata.  Source-level regex rewriting is not acceptable.  Keep a separate
+mapping if readable stack traces are required.
+
+### C#
+
+Use Roslyn (`Microsoft.CodeAnalysis`) for source or Mono.Cecil for assemblies.
+Preprocessor directives, partial classes, expression trees, and `nameof`
+require semantic-model awareness.
+
+---
+
+## 6. Correctness and validation
+
+Every plugin should:
+
+1. compile/re-parse its own output in `validate()`;
+2. preserve protocol strings and public API names;
+3. reject or skip constructs it cannot prove safe;
+4. expose a runtime validation command:
+
+```toml
+[project.validation]
+compile = true
+command = "python -m unittest discover -s tests_runtime -v"
+timeout = 120
+```
+
+The command runs after a successful build with the output directory as cwd.
+`shell=True` is used for convenience, so only run trusted configuration files.
+
+The repository test suite includes execution-equivalence tests for renaming,
+closures, `nonlocal`, comprehensions, string protocol exclusions, opaque
+predicates, flattening, determinism, and mapping persistence.  It also covers
+package-wide import rewriting, both string codecs, JavaScript execution through
+the Babel bridge, TOML round-trips, mode presets, and the CLI.  JavaScript tests
+skip automatically when Node.js or `bridge/node_modules` is unavailable.
+
+```bash
+# PowerShell
+$env:PYTHONPATH="src"; python -m unittest discover -s tests -v
+
+# POSIX
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+---
+
+## 7. Known limitations
+
+* `ast.unparse` discards comments and original formatting; only a shebang is
+  preserved.
+* String forward-reference annotations are not rewritten; use
+  `from __future__ import annotations` or avoid renaming forward-referenced
+  names.
+* Package rewriting covers exact modules inside the input tree.  Dynamic
+  imports, `importlib`, registries keyed by name, star imports, and ambiguous
+  package attributes deliberately disable renaming.
+* Class attributes, methods, enum members, and dataclass field names are
+  preserved.
+* Reflection, `inspect`, pickling, `__qualname__`, and `nameof`-style metadata
+  observe renamed symbols.
+* Python flattening handles only straight-line function bodies.
+* f-strings are not encrypted.
+* HMAC-SHA256 and XOR string codecs are reversible obfuscation, not encryption;
+  the mapping and seed are build secrets.
+* JavaScript requires Node.js on `PATH`; the Java and C# plugins are explicit
+  placeholders.
+* JavaScript flattening is conservative and applies only to straight-line
+  function bodies.
+* Selecting a mode in the GUI resets the pass checkboxes and option fields to the
+  preset; it does not merge your previous edits.  The TOML `mode` key is a
+  baseline and explicit values still override it.
+* The GUI preview shows generated source and a diff, but there is no build
+  history or undo.  Profiles store form settings, not produced output; review the
+  diff and run the validation command before publishing a build.
+
+---
+
+## 8. Security and legal notes
+
+* **Obfuscation is not encryption.**  A client-side key, mapping, or decoder is
+  recoverable by an analyst who controls the device.
+* Never ship `mapping.json` or the master seed with the build artifact.
+* Treat configuration files as code: the validation command is executed.
+* Pin parser/build dependencies (Babel, ASM, Roslyn) and review their supply
+  chain.
+* Check the license and terms of the software you obfuscate; some licenses
+  require corresponding source or prohibit certain distribution models.
+* This project is provided under the MIT license, without warranty.
+
+## License
+
+MIT.  See [LICENSE](LICENSE).

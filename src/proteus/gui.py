@@ -1,0 +1,1277 @@
+"""Tkinter desktop GUI for Proteus.
+
+The GUI is deliberately a thin client over the same ``Config`` and
+``ObfuscationPipeline`` objects used by the CLI.  It never re-implements
+obfuscation logic; it only edits configuration, runs a build in a worker thread,
+and mirrors the pipeline log into a text pane.
+
+Tkinter ships with CPython, so the GUI adds no dependencies.  A display is of
+course required; ``proteus gui`` reports a clear error on headless machines.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import queue
+import secrets
+import sys
+import threading
+import traceback
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Mapping
+
+from .core.config import Config, ValidationConfig
+from .core.errors import ConfigError, ProteusError
+from .core.modes import ModePreset, get_mode, mode_names
+from .core.pipeline import ObfuscationPipeline
+from .core.registry import PluginDescription, default_registry
+
+PASS_ORDER = ("flatten", "rename", "opaque", "strings")
+PASS_LABELS = {
+    "flatten": "Control-flow flattening (conservative)",
+    "rename": "Identifier renaming",
+    "opaque": "Opaque predicates / dead code",
+    "strings": "String encryption (HMAC-SHA256 / XOR)",
+}
+RECENT_LIMIT = 10
+PROFILE_VERSION = 1
+
+
+class _QueueHandler(logging.Handler):
+    """Send log records to the Tk event loop without touching Tk off-thread."""
+
+    def __init__(self, sink: queue.Queue[tuple[Any, ...]]) -> None:
+        super().__init__()
+        self.sink = sink
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.sink.put(("log", record.levelno, self.format(record)))
+        except Exception:  # pragma: no cover - logging must never crash a build
+            self.handleError(record)
+
+
+class ProteusGUI:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Proteus — obfuscation pipeline")
+        self.root.geometry("1180x760")
+        self.root.minsize(940, 620)
+
+        self.registry = default_registry()
+        self.descriptions: dict[str, PluginDescription] = {
+            item.language: item for item in self.registry.describe()
+        }
+        self._queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self._running = False
+        self._active_config: Config | None = None
+        self._widgets_to_lock: list[tk.Widget] = []
+        self._previews: dict[str, tuple[Path, str]] = {}
+        self._state_path = Path.home() / ".proteus" / "gui.json"
+        self._state = self._load_state()
+
+        self._create_variables()
+        self._build_ui()
+        self._apply_mode(get_mode(self.mode_var.get()))
+        self._refresh_profiles()
+        self._refresh_recent()
+        last = self._state.get("last")
+        if isinstance(last, Mapping):
+            try:
+                self._apply_state(last)
+            except (KeyError, TypeError, ValueError):
+                pass
+        self._update_language_info()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._append_log("Ready. Choose an input directory, a language, and a mode.")
+
+    # ------------------------------------------------------------------ state
+
+    def _create_variables(self) -> None:
+        self.config_var = tk.StringVar()
+        self.input_var = tk.StringVar()
+        self.output_var = tk.StringVar()
+        self.language_var = tk.StringVar(value="python")
+        self.mode_var = tk.StringVar(value="balanced")
+        self.seed_var = tk.StringVar()
+        self.mapping_var = tk.StringVar()
+
+        self.pass_vars = {name: tk.BooleanVar(value=False) for name in PASS_ORDER}
+
+        self.rename_locals_var = tk.BooleanVar(value=True)
+        self.rename_module_symbols_var = tk.BooleanVar(value=False)
+        self.rename_module_variables_var = tk.BooleanVar(value=False)
+        self.rename_skip_dynamic_var = tk.BooleanVar(value=True)
+        self.rename_preserve_var = tk.StringVar(value="main, self, cls")
+        self.rename_patterns_var = tk.StringVar(value="__*__")
+
+        self.strings_min_length_var = tk.StringVar(value="1")
+        self.strings_codec_var = tk.StringVar(value="hmac")
+        self.opaque_probability_var = tk.StringVar(value="0.25")
+        self.flatten_min_statements_var = tk.StringVar(value="3")
+
+        self.validation_compile_var = tk.BooleanVar(value=True)
+        self.validation_command_var = tk.StringVar()
+        self.validation_timeout_var = tk.StringVar(value="120")
+        self.overwrite_var = tk.BooleanVar(value=True)
+        self.fail_fast_var = tk.BooleanVar(value=True)
+
+        self.status_var = tk.StringVar(value="Idle")
+        self.language_info_var = tk.StringVar()
+        self.profile_var = tk.StringVar()
+        self.recent_var = tk.StringVar()
+        self.preview_var = tk.StringVar()
+        self.preview_diff_var = tk.BooleanVar(value=True)
+
+    # --------------------------------------------------------------------- UI
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        paned = ttk.Panedwindow(outer, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        form = ttk.Frame(paned, padding=(0, 0, 10, 0))
+        right = ttk.Notebook(paned)
+        paned.add(form, weight=3)
+        paned.add(right, weight=2)
+        log_tab = ttk.Frame(right, padding=8)
+        preview_tab = ttk.Frame(right, padding=8)
+        right.add(log_tab, text="Log")
+        right.add(preview_tab, text="Preview / diff")
+        self.right_notebook = right
+        self.preview_tab = preview_tab
+        self._build_form(form)
+        self._build_log(log_tab)
+        self._build_preview(preview_tab)
+
+        status = ttk.Frame(outer)
+        status.pack(fill="x", pady=(8, 0))
+        ttk.Label(status, text="Status:").pack(side="left")
+        self.status_label = ttk.Label(status, textvariable=self.status_var)
+        self.status_label.pack(side="left", padx=(6, 0))
+
+    def _build_form(self, parent: ttk.Frame) -> None:
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill="both", expand=True)
+
+        project = ttk.Frame(notebook, padding=12)
+        passes = ttk.Frame(notebook, padding=12)
+        options = ttk.Frame(notebook, padding=12)
+        validation = ttk.Frame(notebook, padding=12)
+        notebook.add(project, text="Project")
+        notebook.add(passes, text="Passes")
+        notebook.add(options, text="Options")
+        notebook.add(validation, text="Validation")
+
+        self._build_project_tab(project)
+        self._build_passes_tab(passes)
+        self._build_options_tab(options)
+        self._build_validation_tab(validation)
+
+    def _build_project_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(1, weight=1)
+
+        ttk.Label(tab, text="Config file").grid(row=0, column=0, sticky="w", pady=4)
+        config_entry = ttk.Entry(tab, textvariable=self.config_var)
+        config_entry.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+        config_buttons = ttk.Frame(tab)
+        config_buttons.grid(row=0, column=2, sticky="w")
+        load_button = ttk.Button(config_buttons, text="Load", command=self._load_config)
+        load_button.pack(side="left")
+        save_button = ttk.Button(config_buttons, text="Save", command=self._save_config)
+        save_button.pack(side="left", padx=(4, 0))
+        self._widgets_to_lock.extend([load_button, save_button])
+
+        ttk.Label(tab, text="Input").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(tab, textvariable=self.input_var).grid(
+            row=1, column=1, sticky="ew", padx=6, pady=4
+        )
+        input_buttons = ttk.Frame(tab)
+        input_buttons.grid(row=1, column=2, sticky="w")
+        ttk.Button(input_buttons, text="Folder", command=self._browse_input_dir).pack(
+            side="left"
+        )
+        ttk.Button(input_buttons, text="File", command=self._browse_input_file).pack(
+            side="left", padx=(4, 0)
+        )
+
+        ttk.Label(tab, text="Output").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(tab, textvariable=self.output_var).grid(
+            row=2, column=1, sticky="ew", padx=6, pady=4
+        )
+        ttk.Button(tab, text="Browse", command=self._browse_output).grid(
+            row=2, column=2, sticky="w"
+        )
+
+        ttk.Separator(tab).grid(row=3, column=0, columnspan=3, sticky="ew", pady=10)
+
+        ttk.Label(tab, text="Language").grid(row=4, column=0, sticky="w", pady=4)
+        languages = sorted(self.descriptions) or ["python"]
+        language_combo = ttk.Combobox(
+            tab, textvariable=self.language_var, values=languages, state="readonly"
+        )
+        language_combo.grid(row=4, column=1, sticky="ew", padx=6, pady=4)
+        language_combo.bind("<<ComboboxSelected>>", self._update_language_info)
+
+        self.language_info_label = ttk.Label(
+            tab, textvariable=self.language_info_var, wraplength=520
+        )
+        self.language_info_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Label(tab, text="Mode").grid(row=6, column=0, sticky="w", pady=4)
+        self.mode_combo = ttk.Combobox(
+            tab, textvariable=self.mode_var, values=list(mode_names()), state="readonly"
+        )
+        self.mode_combo.grid(row=6, column=1, sticky="ew", padx=6, pady=4)
+        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
+
+        self.mode_help = ttk.Label(tab, text="", wraplength=520)
+        self.mode_help.grid(row=7, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Label(tab, text="Seed").grid(row=8, column=0, sticky="w", pady=4)
+        seed_entry = ttk.Entry(tab, textvariable=self.seed_var)
+        seed_entry.grid(row=8, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(tab, text="Generate", command=self._generate_seed).grid(
+            row=8, column=2, sticky="w"
+        )
+
+        ttk.Label(tab, text="Mapping").grid(row=9, column=0, sticky="w", pady=4)
+        mapping_entry = ttk.Entry(tab, textvariable=self.mapping_var)
+        mapping_entry.grid(row=9, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(tab, text="Browse", command=self._browse_mapping).grid(
+            row=9, column=2, sticky="w"
+        )
+
+        profiles_row = ttk.Frame(tab)
+        profiles_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        ttk.Label(profiles_row, text="Profile").pack(side="left")
+        self.profile_combo = ttk.Combobox(
+            profiles_row, textvariable=self.profile_var, state="readonly", width=22
+        )
+        self.profile_combo.pack(side="left", padx=(6, 6))
+        ttk.Button(profiles_row, text="Apply", command=self._apply_profile).pack(
+            side="left"
+        )
+        ttk.Button(profiles_row, text="Save as...", command=self._save_profile).pack(
+            side="left", padx=(4, 0)
+        )
+        ttk.Button(profiles_row, text="Delete", command=self._delete_profile).pack(
+            side="left", padx=(4, 0)
+        )
+
+        recent_row = ttk.Frame(tab)
+        recent_row.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Label(recent_row, text="Recent config").pack(side="left")
+        self.recent_combo = ttk.Combobox(
+            recent_row, textvariable=self.recent_var, state="readonly", width=48
+        )
+        self.recent_combo.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.recent_combo.bind("<<ComboboxSelected>>", self._open_recent_config)
+
+        note = (
+            "A mode is a baseline.  Editing passes or options below overrides it. "
+            "The seed and mapping are build secrets: never publish them with the output."
+        )
+        ttk.Label(tab, text=note, wraplength=560, foreground="#555555").grid(
+            row=12, column=0, columnspan=3, sticky="w", pady=(14, 0)
+        )
+
+    def _build_passes_tab(self, tab: ttk.Frame) -> None:
+        ttk.Label(
+            tab,
+            text="Passes run in a safe canonical order: flatten → rename → opaque → strings.",
+            wraplength=560,
+        ).pack(anchor="w", pady=(0, 10))
+        for name in PASS_ORDER:
+            check = ttk.Checkbutton(
+                tab, text=f"{PASS_LABELS[name]}  [{name}]", variable=self.pass_vars[name]
+            )
+            check.pack(anchor="w", pady=4)
+            self._widgets_to_lock.append(check)
+        ttk.Label(
+            tab,
+            text="The plugin rejects any pass it does not implement before writing files.",
+            foreground="#555555",
+            wraplength=560,
+        ).pack(anchor="w", pady=(14, 0))
+
+    def _build_options_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(1, weight=1)
+
+        rename_box = ttk.LabelFrame(tab, text="Rename", padding=10)
+        rename_box.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        rename_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(
+            rename_box, text="Rename locals and parameters", variable=self.rename_locals_var
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Rename module functions/classes (closed world)",
+            variable=self.rename_module_symbols_var,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Rename module variables (highest risk)",
+            variable=self.rename_module_variables_var,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Skip modules using eval/exec/globals/locals/vars",
+            variable=self.rename_skip_dynamic_var,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+
+        ttk.Label(rename_box, text="Preserve names").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(rename_box, textvariable=self.rename_preserve_var).grid(
+            row=4, column=1, sticky="ew", padx=(6, 0), pady=4
+        )
+        ttk.Label(rename_box, text="Preserve patterns").grid(
+            row=5, column=0, sticky="w", pady=4
+        )
+        ttk.Entry(rename_box, textvariable=self.rename_patterns_var).grid(
+            row=5, column=1, sticky="ew", padx=(6, 0), pady=4
+        )
+        ttk.Label(
+            rename_box, text="Comma-separated.  Patterns use shell globs.", foreground="#555555"
+        ).grid(row=6, column=0, columnspan=2, sticky="w")
+
+        strings_box = ttk.LabelFrame(tab, text="Strings", padding=10)
+        strings_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        strings_box.columnconfigure(1, weight=1)
+        ttk.Label(strings_box, text="Minimum length").grid(row=0, column=0, sticky="w")
+        ttk.Entry(strings_box, textvariable=self.strings_min_length_var, width=10).grid(
+            row=0, column=1, sticky="w", padx=(6, 0)
+        )
+        ttk.Label(strings_box, text="Codec").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Combobox(
+            strings_box,
+            textvariable=self.strings_codec_var,
+            values=("hmac", "xor"),
+            state="readonly",
+            width=10,
+        ).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
+        ttk.Label(
+            strings_box,
+            text=(
+                "hmac: HMAC-SHA256 stream cipher (default).  xor: legacy XOR + "
+                "Base64.  Both are reversible; neither replaces real encryption."
+            ),
+            foreground="#555555",
+            wraplength=560,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        opaque_box = ttk.LabelFrame(tab, text="Opaque predicates", padding=10)
+        opaque_box.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        opaque_box.columnconfigure(1, weight=1)
+        ttk.Label(opaque_box, text="Probability (0..1)").grid(row=0, column=0, sticky="w")
+        ttk.Entry(opaque_box, textvariable=self.opaque_probability_var, width=10).grid(
+            row=0, column=1, sticky="w", padx=(6, 0)
+        )
+
+        flatten_box = ttk.LabelFrame(tab, text="Flattening", padding=10)
+        flatten_box.grid(row=3, column=0, sticky="ew")
+        flatten_box.columnconfigure(1, weight=1)
+        ttk.Label(flatten_box, text="Minimum statements").grid(row=0, column=0, sticky="w")
+        ttk.Entry(flatten_box, textvariable=self.flatten_min_statements_var, width=10).grid(
+            row=0, column=1, sticky="w", padx=(6, 0)
+        )
+
+    def _build_validation_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(1, weight=1)
+        ttk.Checkbutton(
+            tab,
+            text="Re-parse / compile generated files",
+            variable=self.validation_compile_var,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Checkbutton(
+            tab, text="Overwrite existing output", variable=self.overwrite_var
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Checkbutton(
+            tab, text="Stop after the first file error", variable=self.fail_fast_var
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
+
+        ttk.Label(tab, text="Validation command").grid(row=3, column=0, sticky="w", pady=(12, 4))
+        ttk.Entry(tab, textvariable=self.validation_command_var).grid(
+            row=3, column=1, sticky="ew", padx=6, pady=(12, 4)
+        )
+        ttk.Label(tab, text="Timeout (seconds)").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(tab, textvariable=self.validation_timeout_var, width=10).grid(
+            row=4, column=1, sticky="w", padx=6, pady=4
+        )
+        ttk.Label(
+            tab,
+            text=(
+                "The command runs with the output directory as cwd and shell=True. "
+                "Only run configuration files you trust."
+            ),
+            foreground="#555555",
+            wraplength=560,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(12, 0))
+
+    def _build_log(self, parent: ttk.Frame) -> None:
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x", pady=(0, 6))
+
+        self.run_button = ttk.Button(toolbar, text="Run", command=self._run_clicked)
+        self.run_button.pack(side="left")
+        self.dry_run_button = ttk.Button(
+            toolbar, text="Dry run", command=self._dry_run_clicked
+        )
+        self.dry_run_button.pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="Clear log", command=self._clear_log).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(toolbar, text="Plugins", command=self._show_plugins).pack(
+            side="right"
+        )
+        self._widgets_to_lock.extend([self.run_button, self.dry_run_button])
+
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        self.log_text = tk.Text(
+            frame,
+            wrap="word",
+            state="disabled",
+            font=("Consolas", 9),
+            background="#101418",
+            foreground="#d6dde6",
+            insertbackground="#d6dde6",
+        )
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.log_text.tag_configure("warning", foreground="#e5b567")
+        self.log_text.tag_configure("error", foreground="#ff7b72")
+        self.log_text.tag_configure("success", foreground="#7ee787")
+
+    def _build_preview(self, parent: ttk.Frame) -> None:
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x", pady=(0, 6))
+        ttk.Label(toolbar, text="File").pack(side="left")
+        self.preview_combo = ttk.Combobox(
+            toolbar, textvariable=self.preview_var, state="readonly", width=30
+        )
+        self.preview_combo.pack(side="left", padx=(6, 6))
+        self.preview_combo.bind("<<ComboboxSelected>>", self._show_preview)
+        ttk.Checkbutton(
+            toolbar,
+            text="Diff vs source",
+            variable=self.preview_diff_var,
+            command=self._show_preview,
+        ).pack(side="left")
+        ttk.Button(toolbar, text="Copy", command=self._copy_preview).pack(side="right")
+
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        self.preview_text = tk.Text(
+            frame,
+            wrap="none",
+            state="disabled",
+            font=("Consolas", 9),
+            background="#f6f8fa",
+            foreground="#1f2328",
+        )
+        yscroll = ttk.Scrollbar(frame, orient="vertical", command=self.preview_text.yview)
+        xscroll = ttk.Scrollbar(frame, orient="horizontal", command=self.preview_text.xview)
+        self.preview_text.configure(
+            yscrollcommand=yscroll.set, xscrollcommand=xscroll.set
+        )
+        self.preview_text.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        self.preview_text.tag_configure("add", foreground="#116329", background="#e6ffec")
+        self.preview_text.tag_configure("del", foreground="#82071e", background="#ffebe9")
+        self.preview_text.tag_configure("hunk", foreground="#0550ae")
+        self.preview_text.tag_configure("meta", foreground="#57606a")
+        self._set_preview_text(
+            "Run a build or a dry run to see generated code and a diff."
+        )
+
+    # --------------------------------------------------------------- state
+
+    def _load_state(self) -> dict[str, Any]:
+        default: dict[str, Any] = {
+            "version": PROFILE_VERSION,
+            "profiles": {},
+            "recent": [],
+            "last": None,
+        }
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+        if not isinstance(raw, Mapping):
+            return default
+        profiles_raw = raw.get("profiles")
+        profiles = (
+            {
+                str(name): dict(value)
+                for name, value in profiles_raw.items()
+                if isinstance(value, Mapping)
+            }
+            if isinstance(profiles_raw, Mapping)
+            else {}
+        )
+        recent_raw = raw.get("recent")
+        recent = (
+            [str(item) for item in recent_raw if isinstance(item, str)]
+            if isinstance(recent_raw, list)
+            else []
+        )
+        last = raw.get("last")
+        return {
+            "version": PROFILE_VERSION,
+            "profiles": profiles,
+            "recent": recent[:RECENT_LIMIT],
+            "last": dict(last) if isinstance(last, Mapping) else None,
+        }
+
+    def _save_state(self) -> None:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._state_path.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(self._state, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            temporary.replace(self._state_path)
+        except OSError as exc:
+            logging.getLogger("proteus").warning("cannot save GUI state: %s", exc)
+
+    def _form_state(self) -> dict[str, Any]:
+        return {
+            "config": self.config_var.get(),
+            "input": self.input_var.get(),
+            "output": self.output_var.get(),
+            "language": self.language_var.get(),
+            "mode": self.mode_var.get(),
+            "seed": self.seed_var.get(),
+            "mapping": self.mapping_var.get(),
+            "passes": [name for name in PASS_ORDER if self.pass_vars[name].get()],
+            "rename": {
+                "locals": self.rename_locals_var.get(),
+                "module_symbols": self.rename_module_symbols_var.get(),
+                "module_variables": self.rename_module_variables_var.get(),
+                "skip_dynamic_modules": self.rename_skip_dynamic_var.get(),
+                "preserve": _split(self.rename_preserve_var.get()),
+                "preserve_patterns": _split(self.rename_patterns_var.get()),
+            },
+            "strings": {
+                "min_length": self.strings_min_length_var.get(),
+                "codec": self.strings_codec_var.get(),
+            },
+            "opaque": {"probability": self.opaque_probability_var.get()},
+            "flatten": {"min_statements": self.flatten_min_statements_var.get()},
+            "validation": {
+                "compile": self.validation_compile_var.get(),
+                "command": self.validation_command_var.get(),
+                "timeout": self.validation_timeout_var.get(),
+            },
+            "overwrite": self.overwrite_var.get(),
+            "fail_fast": self.fail_fast_var.get(),
+        }
+
+    def _apply_state(self, state: Mapping[str, Any]) -> None:
+        for key, var in (
+            ("config", self.config_var),
+            ("input", self.input_var),
+            ("output", self.output_var),
+            ("language", self.language_var),
+            ("mode", self.mode_var),
+            ("seed", self.seed_var),
+            ("mapping", self.mapping_var),
+        ):
+            value = state.get(key)
+            if isinstance(value, str):
+                var.set(value)
+
+        passes = state.get("passes")
+        if isinstance(passes, list):
+            for name, var in self.pass_vars.items():
+                var.set(name in passes)
+
+        rename = _table(state, "rename")
+        _set_bool(rename, "locals", self.rename_locals_var)
+        _set_bool(rename, "module_symbols", self.rename_module_symbols_var)
+        _set_bool(rename, "module_variables", self.rename_module_variables_var)
+        _set_bool(rename, "skip_dynamic_modules", self.rename_skip_dynamic_var)
+        if isinstance(rename.get("preserve"), (list, tuple)):
+            self.rename_preserve_var.set(_join(rename["preserve"]))
+        if isinstance(rename.get("preserve_patterns"), (list, tuple)):
+            self.rename_patterns_var.set(_join(rename["preserve_patterns"]))
+
+        strings = _table(state, "strings")
+        if "min_length" in strings:
+            self.strings_min_length_var.set(str(strings["min_length"]))
+        codec = strings.get("codec")
+        if isinstance(codec, str) and codec in ("hmac", "xor"):
+            self.strings_codec_var.set(codec)
+
+        opaque = _table(state, "opaque")
+        if "probability" in opaque:
+            self.opaque_probability_var.set(str(opaque["probability"]))
+        flatten = _table(state, "flatten")
+        if "min_statements" in flatten:
+            self.flatten_min_statements_var.set(str(flatten["min_statements"]))
+
+        validation = _table(state, "validation")
+        _set_bool(validation, "compile", self.validation_compile_var)
+        if isinstance(validation.get("command"), str):
+            self.validation_command_var.set(validation["command"])
+        if "timeout" in validation:
+            self.validation_timeout_var.set(str(validation["timeout"]))
+        _set_bool(state, "overwrite", self.overwrite_var)
+        _set_bool(state, "fail_fast", self.fail_fast_var)
+
+        try:
+            self.mode_help.configure(text=get_mode(self.mode_var.get()).description)
+        except ProteusError:
+            pass
+
+    def _refresh_profiles(self) -> None:
+        profiles = self._state.get("profiles", {})
+        names = sorted(profiles) if isinstance(profiles, Mapping) else []
+        if hasattr(self, "profile_combo"):
+            self.profile_combo.configure(values=names)
+        if self.profile_var.get() not in names:
+            self.profile_var.set(names[0] if names else "")
+
+    def _refresh_recent(self) -> None:
+        recent = [p for p in self._state.get("recent", []) if isinstance(p, str)]
+        if hasattr(self, "recent_combo"):
+            self.recent_combo.configure(values=recent)
+        if self.recent_var.get() not in recent:
+            self.recent_var.set(recent[0] if recent else "")
+
+    def _remember_config(self, path: str) -> None:
+        recent = [p for p in self._state.get("recent", []) if isinstance(p, str)]
+        value = str(path)
+        recent = [value] + [item for item in recent if item != value]
+        self._state["recent"] = recent[:RECENT_LIMIT]
+        self._save_state()
+        self._refresh_recent()
+
+    def _save_profile(self) -> None:
+        name = simpledialog.askstring(
+            "Save profile", "Profile name:", parent=self.root
+        )
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        profiles = self._state.get("profiles")
+        if not isinstance(profiles, dict):
+            profiles = {}
+            self._state["profiles"] = profiles
+        profiles[name] = self._form_state()
+        self._save_state()
+        self.profile_var.set(name)
+        self._refresh_profiles()
+        self._append_log(f"Saved profile: {name}")
+
+    def _apply_profile(self) -> None:
+        name = self.profile_var.get()
+        profiles = self._state.get("profiles", {})
+        state = profiles.get(name) if isinstance(profiles, Mapping) else None
+        if not isinstance(state, Mapping):
+            messagebox.showinfo("Profiles", "No profile selected.")
+            return
+        self._apply_state(state)
+        self._update_language_info()
+        self._append_log(f"Applied profile: {name}")
+
+    def _delete_profile(self) -> None:
+        name = self.profile_var.get()
+        profiles = self._state.get("profiles", {})
+        if not isinstance(profiles, dict) or name not in profiles:
+            return
+        if not messagebox.askyesno("Delete profile", f"Delete profile {name!r}?"):
+            return
+        del profiles[name]
+        self._save_state()
+        self._refresh_profiles()
+        self._append_log(f"Deleted profile: {name}")
+
+    def _on_close(self) -> None:
+        try:
+            self._state["last"] = self._form_state()
+            self._save_state()
+        finally:
+            self.root.destroy()
+
+    # ------------------------------------------------------------- preview
+
+    def _set_preview_text(self, text: str) -> None:
+        self.preview_text.configure(state="normal")
+        self.preview_text.delete("1.0", "end")
+        self.preview_text.insert("1.0", text)
+        self.preview_text.configure(state="disabled")
+
+    def _refresh_preview_choices(self) -> None:
+        names = sorted(self._previews)
+        self.preview_combo.configure(values=names)
+        if not names:
+            self.preview_var.set("")
+            self._set_preview_text("No previews were produced for this build.")
+            return
+        if self.preview_var.get() not in names:
+            self.preview_var.set(names[0])
+        self._show_preview()
+
+    def _collect_previews(self, result: Any, config: Config | None) -> None:
+        self._previews = {}
+        if config is None:
+            self._refresh_preview_choices()
+            return
+        root = config.input if config.input.is_dir() else config.input.parent
+        for file_result in result.files:
+            preview = getattr(file_result, "preview", None)
+            if not preview:
+                continue
+            try:
+                name = file_result.source.relative_to(root).as_posix()
+            except ValueError:
+                name = file_result.source.name
+            self._previews[name] = (file_result.source, preview)
+        self._refresh_preview_choices()
+        if self._previews:
+            self.right_notebook.select(self.preview_tab)
+
+    def _show_preview(self, _event: tk.Event[Any] | None = None) -> None:
+        item = self._previews.get(self.preview_var.get())
+        if item is None:
+            return
+        source_path, preview = item
+        if not self.preview_diff_var.get():
+            self._set_preview_text(preview)
+            return
+        try:
+            original = source_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self._set_preview_text(f"Cannot read {source_path}: {exc}")
+            return
+        name = self.preview_var.get()
+        diff = list(
+            difflib.unified_diff(
+                original.splitlines(),
+                preview.splitlines(),
+                fromfile=f"original/{name}",
+                tofile=f"obfuscated/{name}",
+                lineterm="",
+            )
+        )
+        self._render_diff(diff)
+
+    def _render_diff(self, lines: list[str]) -> None:
+        self.preview_text.configure(state="normal")
+        self.preview_text.delete("1.0", "end")
+        if not lines:
+            self.preview_text.insert("1.0", "No textual changes.")
+        for line in lines:
+            if line.startswith("+++") or line.startswith("---"):
+                tag = "meta"
+            elif line.startswith("@@"):
+                tag = "hunk"
+            elif line.startswith("+"):
+                tag = "add"
+            elif line.startswith("-"):
+                tag = "del"
+            else:
+                tag = ""
+            self.preview_text.insert("end", line + "\n", tag)
+        self.preview_text.configure(state="disabled")
+
+    def _copy_preview(self) -> None:
+        text = self.preview_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self._append_log("Copied preview to the clipboard.")
+
+    # ------------------------------------------------------------------ modes
+
+    def _on_mode_change(self, _event: tk.Event[Any] | None = None) -> None:
+        try:
+            preset = get_mode(self.mode_var.get())
+        except ProteusError:
+            return
+        self._apply_mode(preset)
+
+    def _apply_mode(self, preset: ModePreset) -> None:
+        self.mode_var.set(preset.name)
+        for name, var in self.pass_vars.items():
+            var.set(name in preset.passes)
+
+        options = preset.options
+        rename = options.get("rename", {})
+        self.rename_locals_var.set(bool(rename.get("locals", True)))
+        self.rename_module_symbols_var.set(bool(rename.get("module_symbols", False)))
+        self.rename_module_variables_var.set(bool(rename.get("module_variables", False)))
+        self.rename_skip_dynamic_var.set(bool(rename.get("skip_dynamic_modules", True)))
+        self.rename_preserve_var.set(", ".join(rename.get("preserve", [])))
+        self.rename_patterns_var.set(", ".join(rename.get("preserve_patterns", [])))
+
+        self.strings_min_length_var.set(str(options.get("strings", {}).get("min_length", 1)))
+        self.strings_codec_var.set(
+            str(options.get("strings", {}).get("codec", "hmac"))
+        )
+        self.opaque_probability_var.set(
+            str(options.get("opaque", {}).get("probability", 0.25))
+        )
+        self.flatten_min_statements_var.set(
+            str(options.get("flatten", {}).get("min_statements", 3))
+        )
+        self.mode_help.configure(text=f"{preset.title} — {preset.description}\nRisk: {preset.risk}")
+
+    def _update_language_info(self, _event: tk.Event[Any] | None = None) -> None:
+        language = self.language_var.get()
+        info = self.descriptions.get(language)
+        if info is None:
+            self.language_info_var.set(f"Unknown language {language!r}.")
+            self.language_info_label.configure(foreground="#b00020")
+            return
+        if not info.supported:
+            self.language_info_var.set(
+                f"{info.display_name}: not supported — {info.reason or 'no backend'}"
+            )
+            self.language_info_label.configure(foreground="#b00020")
+            return
+        self.language_info_var.set(
+            f"{info.display_name} — extensions {', '.join(info.extensions)}; "
+            f"passes: {', '.join(info.capabilities)}"
+        )
+        self.language_info_label.configure(foreground="#2e7d32")
+
+    # --------------------------------------------------------------- form I/O
+
+    def _generate_seed(self) -> None:
+        self.seed_var.set(secrets.token_hex(16))
+
+    def _browse_input_dir(self) -> None:
+        directory = filedialog.askdirectory(title="Select input directory")
+        if directory:
+            self.input_var.set(directory)
+
+    def _browse_input_file(self) -> None:
+        filename = filedialog.askopenfilename(title="Select input file")
+        if filename:
+            self.input_var.set(filename)
+
+    def _browse_output(self) -> None:
+        directory = filedialog.askdirectory(title="Select output directory")
+        if directory:
+            self.output_var.set(directory)
+
+    def _browse_mapping(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            title="Select mapping file",
+            defaultextension=".json",
+            filetypes=[("JSON mapping", "*.json"), ("All files", "*.*")],
+        )
+        if filename:
+            self.mapping_var.set(filename)
+
+    def _load_config(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Open Proteus config",
+            filetypes=[("TOML config", "*.toml"), ("All files", "*.*")],
+        )
+        if not filename:
+            return
+        self._load_config_path(Path(filename))
+
+    def _load_config_path(self, path: Path) -> None:
+        try:
+            config = Config.load(path)
+        except (ProteusError, OSError) as exc:
+            messagebox.showerror("Cannot load config", str(exc))
+            return
+        self._config_to_form(config)
+        self._remember_config(str(config.config_path or path))
+        self._append_log(f"Loaded config: {config.config_path or path}")
+
+    def _open_recent_config(self, _event: tk.Event[Any] | None = None) -> None:
+        path = self.recent_var.get().strip()
+        if path:
+            self._load_config_path(Path(path))
+
+    def _config_to_form(self, config: Config) -> None:
+        self.config_var.set(str(config.config_path or ""))
+        self.input_var.set(str(config.input))
+        self.output_var.set(str(config.output))
+        self.language_var.set(config.language)
+        self.mode_var.set(config.mode or "balanced")
+        self.seed_var.set(config.seed or "")
+        self.mapping_var.set(str(config.mapping) if config.mapping else "")
+
+        for name, var in self.pass_vars.items():
+            var.set(name in config.passes)
+
+        rename = _table(config.plugin_options, "rename")
+        self.rename_locals_var.set(bool(rename.get("locals", True)))
+        self.rename_module_symbols_var.set(bool(rename.get("module_symbols", False)))
+        self.rename_module_variables_var.set(bool(rename.get("module_variables", False)))
+        self.rename_skip_dynamic_var.set(bool(rename.get("skip_dynamic_modules", True)))
+        self.rename_preserve_var.set(_join(rename.get("preserve", ())))
+        self.rename_patterns_var.set(_join(rename.get("preserve_patterns", ())))
+
+        strings = _table(config.plugin_options, "strings")
+        self.strings_min_length_var.set(str(strings.get("min_length", 1)))
+        codec = strings.get("codec", "hmac")
+        self.strings_codec_var.set(codec if codec in ("hmac", "xor") else "hmac")
+
+        opaque = _table(config.plugin_options, "opaque")
+        self.opaque_probability_var.set(str(opaque.get("probability", 0.25)))
+
+        flatten = _table(config.plugin_options, "flatten")
+        self.flatten_min_statements_var.set(str(flatten.get("min_statements", 3)))
+
+        self.validation_compile_var.set(config.validation.compile)
+        self.validation_command_var.set(config.validation.command or "")
+        self.validation_timeout_var.set(str(config.validation.timeout))
+        self.overwrite_var.set(config.overwrite)
+        self.fail_fast_var.set(config.fail_fast)
+
+        self._update_language_info()
+        try:
+            self.mode_help.configure(
+                text=f"{get_mode(self.mode_var.get()).description}"
+            )
+        except ProteusError:
+            pass
+
+    def _form_to_config(self) -> Config:
+        input_raw = self.input_var.get().strip()
+        output_raw = self.output_var.get().strip()
+        if not input_raw:
+            raise ConfigError("choose an input file or directory")
+        if not output_raw:
+            raise ConfigError("choose an output directory")
+
+        input_path = Path(input_raw).expanduser().resolve()
+        output_path = Path(output_raw).expanduser().resolve()
+        if not input_path.exists():
+            raise ConfigError(f"input path does not exist: {input_path}")
+
+        language = self.language_var.get().strip()
+        if not language:
+            raise ConfigError("choose a language")
+
+        passes = tuple(name for name in PASS_ORDER if self.pass_vars[name].get())
+        if not passes:
+            raise ConfigError("select at least one pass")
+
+        mapping_raw = self.mapping_var.get().strip()
+        mapping = Path(mapping_raw).expanduser().resolve() if mapping_raw else None
+        seed = self.seed_var.get().strip() or None
+        config_raw = self.config_var.get().strip()
+        config_path = Path(config_raw).expanduser().resolve() if config_raw else None
+
+        plugin_options = {
+            "rename": {
+                "locals": self.rename_locals_var.get(),
+                "module_symbols": self.rename_module_symbols_var.get(),
+                "module_variables": self.rename_module_variables_var.get(),
+                "skip_dynamic_modules": self.rename_skip_dynamic_var.get(),
+                "preserve": _split(self.rename_preserve_var.get()),
+                "preserve_patterns": _split(self.rename_patterns_var.get()),
+            },
+            "strings": {
+                "min_length": _int_value(
+                    self.strings_min_length_var.get(),
+                    "strings.min_length",
+                    minimum=0,
+                ),
+                "codec": self.strings_codec_var.get(),
+            },
+            "opaque": {
+                "probability": _float_value(
+                    self.opaque_probability_var.get(),
+                    "opaque.probability",
+                    minimum=0.0,
+                    maximum=1.0,
+                )
+            },
+            "flatten": {
+                "min_statements": _int_value(
+                    self.flatten_min_statements_var.get(),
+                    "flatten.min_statements",
+                    minimum=1,
+                )
+            },
+        }
+
+        timeout = _float_value(
+            self.validation_timeout_var.get(), "validation.timeout", minimum=0.001
+        )
+        command = self.validation_command_var.get().strip() or None
+
+        return Config(
+            input=input_path,
+            output=output_path,
+            language=language,
+            mode=self.mode_var.get().strip() or None,
+            passes=passes,
+            seed=seed,
+            mapping=mapping,
+            overwrite=self.overwrite_var.get(),
+            fail_fast=self.fail_fast_var.get(),
+            plugin_options=plugin_options,
+            validation=ValidationConfig(
+                compile=self.validation_compile_var.get(),
+                command=command,
+                timeout=timeout,
+            ),
+            config_path=config_path,
+        )
+
+    def _save_config(self) -> None:
+        try:
+            config = self._form_to_config()
+        except (ProteusError, OSError) as exc:
+            messagebox.showerror("Invalid configuration", str(exc))
+            return
+
+        path = self.config_var.get().strip()
+        if not path:
+            path = filedialog.asksaveasfilename(
+                title="Save Proteus config",
+                defaultextension=".toml",
+                filetypes=[("TOML config", "*.toml"), ("All files", "*.*")],
+            )
+            if not path:
+                return
+        try:
+            target = config.save(path)
+        except (ProteusError, OSError) as exc:
+            messagebox.showerror("Cannot save config", str(exc))
+            return
+        self.config_var.set(str(target))
+        self._remember_config(str(target))
+        self._append_log(f"Saved config: {target}")
+
+    # ----------------------------------------------------------------- builds
+
+    def _run_clicked(self) -> None:
+        self._start_build(dry_run=False)
+
+    def _dry_run_clicked(self) -> None:
+        self._start_build(dry_run=True)
+
+    def _start_build(self, *, dry_run: bool) -> None:
+        if self._running:
+            return
+        try:
+            config = self._form_to_config()
+        except (ProteusError, OSError) as exc:
+            messagebox.showerror("Invalid configuration", str(exc))
+            return
+        if dry_run:
+            config = config.with_overrides(dry_run=True)
+        config = config.with_overrides(collect_previews=True)
+
+        self._active_config = config
+        self._running = True
+        self._set_running(True)
+        self.status_var.set("Running dry run..." if dry_run else "Running build...")
+        self.status_label.configure(foreground="#7a4b00")
+        self._append_log("=" * 72)
+        self._append_log(
+            f"{'Dry run' if dry_run else 'Build'}: {config.language} | "
+            f"mode={config.mode or 'custom'} | passes={', '.join(config.passes)}"
+        )
+
+        sink: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self._queue = sink
+        handler = _QueueHandler(sink)
+        handler.setFormatter(logging.Formatter("%(levelname)-7s %(message)s"))
+        logger = logging.getLogger("proteus")
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+
+        def worker() -> None:
+            try:
+                result = ObfuscationPipeline(config).run()
+                sink.put(("done", result))
+            except Exception as exc:  # noqa: BLE001 - reported to the user
+                sink.put(("error", traceback.format_exc(), str(exc)))
+            finally:
+                logger.removeHandler(handler)
+
+        threading.Thread(target=worker, name="proteus-build", daemon=True).start()
+        self.root.after(100, self._poll_queue)
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    _, level, message = item
+                    self._append_log(message, level=level)
+                elif kind == "done":
+                    self._handle_done(item[1])
+                elif kind == "error":
+                    self._handle_error(item[1], item[2])
+        except queue.Empty:
+            pass
+
+        if self._running:
+            self.root.after(120, self._poll_queue)
+
+    def _handle_done(self, result: Any) -> None:
+        self._running = False
+        self._set_running(False)
+        config = self._active_config
+        self._collect_previews(result, config)
+
+        if result.errors:
+            self.status_var.set("Finished with errors")
+            self.status_label.configure(foreground="#b00020")
+            self._append_log(
+                f"Finished with {len(result.errors)} file error(s).", level=logging.ERROR
+            )
+            for path, message in result.errors:
+                self._append_log(f"  {path}: {message}", level=logging.ERROR)
+            messagebox.showwarning(
+                "Build finished with errors",
+                f"{len(result.errors)} file(s) failed. See the log for details.",
+            )
+            return
+
+        self.status_var.set("Dry run complete" if result.dry_run else "Build complete")
+        self.status_label.configure(foreground="#2e7d32")
+        self._append_log(
+            f"Done: {len(result.files)} file(s); seed {result.seed}.",
+            level=logging.INFO,
+        )
+        if result.dry_run:
+            self._append_log("Dry run: no files were written.")
+        else:
+            self._append_log(
+                f"Output: {config.output if config else '<unknown>'}; "
+                f"mapping: {result.mapping_path or '<in-memory>'}."
+            )
+        messagebox.showinfo(
+            "Proteus",
+            f"{'Dry run' if result.dry_run else 'Build'} complete: "
+            f"{len(result.files)} file(s).",
+        )
+
+    def _handle_error(self, details: str, message: str) -> None:
+        self._running = False
+        self._set_running(False)
+        self.status_var.set("Build failed")
+        self.status_label.configure(foreground="#b00020")
+        self._append_log(details.rstrip(), level=logging.ERROR)
+        messagebox.showerror("Build failed", message or "See the log for details.")
+
+    def _set_running(self, running: bool) -> None:
+        state = "disabled" if running else "normal"
+        for widget in (self.run_button, self.dry_run_button):
+            widget.configure(state=state)
+        for widget in self._widgets_to_lock:
+            try:
+                widget.configure(state=state)
+            except tk.TclError:  # pragma: no cover - widget destroyed
+                pass
+
+    def _show_plugins(self) -> None:
+        lines = []
+        for item in sorted(self.descriptions.values(), key=lambda entry: entry.language):
+            status = "ready" if item.supported else "not supported"
+            lines.append(f"{item.language}: {item.display_name} [{status}]")
+            lines.append(f"  extensions: {', '.join(item.extensions)}")
+            lines.append(f"  passes: {', '.join(item.capabilities) or '-'}")
+            if item.reason:
+                lines.append(f"  reason: {item.reason}")
+        messagebox.showinfo("Language plugins", "\n".join(lines))
+
+    # --------------------------------------------------------------------- log
+
+    def _append_log(self, message: str, *, level: int = logging.INFO) -> None:
+        tag = "error" if level >= logging.ERROR else "warning" if level >= logging.WARNING else ""
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message + "\n", tag)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+
+# --------------------------------------------------------------------- helpers
+
+
+def _table(options: Any, name: str) -> dict[str, Any]:
+    value = options.get(name, {}) if isinstance(options, Mapping) else {}
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _split(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def _join(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value)
+    return str(value)
+
+
+def _set_bool(
+    table: Mapping[str, Any], key: str, variable: tk.BooleanVar
+) -> None:
+    value = table.get(key)
+    if isinstance(value, bool):
+        variable.set(value)
+
+
+def _int_value(raw: str, label: str, *, minimum: int) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{label} must be an integer") from exc
+    if value < minimum:
+        raise ConfigError(f"{label} must be >= {minimum}")
+    return value
+
+
+def _float_value(
+    raw: str, label: str, *, minimum: float, maximum: float | None = None
+) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{label} must be a number") from exc
+    if value < minimum or (maximum is not None and value > maximum):
+        if maximum is None:
+            raise ConfigError(f"{label} must be >= {minimum}")
+        raise ConfigError(f"{label} must be between {minimum} and {maximum}")
+    return value
+
+
+def main() -> int:
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(
+            "Proteus GUI needs a graphical display and a Tk-enabled Python: "
+            f"{exc}",
+            file=sys.stderr,
+        )
+        return 1
+    ProteusGUI(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

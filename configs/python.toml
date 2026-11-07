@@ -1,0 +1,37 @@
+[project]
+input = "../examples/python/input"
+output = "../build/python"
+language = "python"
+# A mode is a baseline; explicit passes/options below override it.
+mode = "aggressive"
+passes = ["flatten", "rename", "opaque", "strings"]
+seed = "replace-me-with-a-real-random-seed"
+mapping = "../build/python-mapping.json"
+overwrite = true
+fail_fast = true
+
+[project.validation]
+compile = true
+command = "python app.py"
+timeout = 30
+
+[python.rename]
+locals = true
+# This example is a single-file application, so module-level functions and
+# classes may be renamed.  For a library, keep this false or list every public
+# symbol in __all__ / preserve.
+module_symbols = true
+module_variables = false
+preserve = ["main", "self", "cls"]
+preserve_patterns = ["__*__"]
+skip_dynamic_modules = true
+
+[python.strings]
+min_length = 1
+codec = "hmac"
+
+[python.opaque]
+probability = 0.5
+
+[python.flatten]
+min_statements = 3

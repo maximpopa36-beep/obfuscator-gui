@@ -1,0 +1,17 @@
+{
+  "name": "proteus-babel-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Babel-based JavaScript backend for the Proteus obfuscation pipeline.",
+  "type": "commonjs",
+  "main": "obfuscate.js",
+  "scripts": {
+    "test": "node obfuscate.js --self-test"
+  },
+  "dependencies": {
+    "@babel/generator": "^7.26.0",
+    "@babel/parser": "^7.26.0",
+    "@babel/traverse": "^7.26.0",
+    "@babel/types": "^7.26.0"
+  }
+}

@@ -1,0 +1,179 @@
+"""Persistent, collision-checked identifier mapping.
+
+The mapping is intentionally language-neutral: a plugin supplies a namespace
+(module + lexical scope), an original identifier, and a kind.  The core owns
+allocation so the same input and seed always produce the same output and a
+partially finished run can be resumed without reusing a name.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import keyword
+import os
+import tempfile
+from pathlib import Path
+from typing import Iterable, Mapping
+
+from .errors import MappingError
+
+_SEP = "\x1f"
+_VERSION = 1
+
+
+class NameMapping:
+    def __init__(
+        self,
+        seed: str,
+        entries: Mapping[str, str] | None = None,
+    ) -> None:
+        self.seed = seed
+        self._entries: dict[str, str] = dict(entries or {})
+        # Names generated during this run.  Names loaded from disk are included
+        # so a resumed run cannot generate a duplicate.
+        self._used: set[str] = set(self._entries.values())
+        self._reserved: dict[str, set[str]] = {}
+
+    @classmethod
+    def load(cls, path: Path) -> "NameMapping":
+        if not path.exists():
+            return cls("")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise MappingError(f"cannot read mapping {path}: {exc}") from exc
+        if not isinstance(payload, dict) or payload.get("version") != _VERSION:
+            raise MappingError(f"unsupported mapping format in {path}")
+        seed = payload.get("seed")
+        entries = payload.get("names")
+        if not isinstance(seed, str) or not seed:
+            raise MappingError(f"mapping {path} has no seed")
+        if not isinstance(entries, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in entries.items()
+        ):
+            raise MappingError(f"mapping {path} has an invalid names table")
+        if len(set(entries.values())) != len(entries):
+            raise MappingError(f"mapping {path} contains duplicate generated names")
+        return cls(seed, entries)
+
+    def _key(self, language: str, namespace: str, original: str, kind: str) -> str:
+        return _SEP.join((language, namespace, kind, original))
+
+    def mangle(
+        self,
+        *,
+        language: str,
+        namespace: str,
+        original: str,
+        kind: str,
+        reserved: Iterable[str] = (),
+    ) -> str:
+        """Return a stable, unique replacement for ``original``.
+
+        ``reserved`` is the set of identifiers that already occur in the
+        current compilation unit.  It must be supplied on every call so a
+        loaded mapping cannot accidentally collide with hand-written code.
+        """
+
+        reserved_set = self._reserved.setdefault(namespace, set())
+        reserved_set.update(reserved)
+        key = self._key(language, namespace, original, kind)
+        existing = self._entries.get(key)
+        if existing is not None:
+            if existing in reserved_set or existing in keyword.kwlist:
+                raise MappingError(
+                    f"mapped name {existing!r} for {original!r} collides with "
+                    f"source identifiers in namespace {namespace!r}"
+                )
+            return existing
+
+        counter = 0
+        while True:
+            digest = hmac.new(
+                self.seed.encode("utf-8"),
+                f"{key}{_SEP}{counter}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            candidate = f"_0x{digest[:12]}"
+            if (
+                candidate not in self._used
+                and candidate not in reserved_set
+                and candidate not in keyword.kwlist
+            ):
+                break
+            counter += 1
+            if counter > 100_000:
+                raise MappingError("unable to allocate a unique identifier")
+
+        self._entries[key] = candidate
+        self._used.add(candidate)
+        return candidate
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "version": _VERSION,
+            "seed": self.seed,
+            "names": dict(sorted(self._entries.items())),
+        }
+
+    def record(
+        self,
+        *,
+        language: str,
+        namespace: str,
+        original: str,
+        kind: str,
+        generated: str,
+    ) -> None:
+        """Record a name allocated by an external backend (for example Babel).
+
+        External backends need their own scope-aware allocator.  The core still
+        owns persistence and the global uniqueness check, so a resumed build
+        cannot reuse a generated name in another file.
+        """
+
+        if not generated:
+            raise MappingError("generated name must be non-empty")
+        key = self._key(language, namespace, original, kind)
+        existing = self._entries.get(key)
+        if existing is not None:
+            if existing != generated:
+                raise MappingError(
+                    f"external backend proposed {generated!r} for {original!r}, "
+                    f"but the mapping already stores {existing!r}"
+                )
+            return
+        if generated in self._used:
+            raise MappingError(
+                f"external backend reused generated name {generated!r} "
+                f"for {original!r} in namespace {namespace!r}"
+            )
+        self._entries[key] = generated
+        self._used.add(generated)
+
+    def save(self, path: Path) -> None:
+        """Atomically persist the table.
+
+        The mapping is sensitive: it is the Rosetta Stone for the build.  Keep
+        it outside the published artifact and restrict access accordingly.
+        """
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.dumps(self.as_dict(), indent=2, ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(data)
+            os.replace(tmp_name, path)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+
+    def __len__(self) -> int:
+        return len(self._entries)
