@@ -9,12 +9,12 @@ discovery, the `parse -> transform -> emit` lifecycle, validation, and atomic
 output.  Each language plugin owns its parser, intermediate representation,
 transforms, printer, and syntax validation.
 
-> **Status: alpha / educational.**  The Python and JavaScript plugins are
-> functional and tested.  Four obfuscation presets, a Tkinter desktop GUI, and
-> standalone Windows executables ship with the core.  Java and C# are registered
-> placeholders that fail with an explicit "not supported" error.  Obfuscation
-> raises the cost of reverse engineering; it is not encryption and does not
-> protect secrets shipped inside a client.
+> **Status: alpha / educational.**  The Python, JavaScript, Java bytecode, and
+> C# plugins are functional and tested.  Four obfuscation presets, a Tkinter
+> desktop GUI, and standalone Windows/macOS/Linux executables ship with the core.
+> Java operates on compiled `.class`/`.jar` files; C# uses a Roslyn bridge built
+> from the .NET SDK.  Obfuscation raises the cost of reverse engineering; it is
+> not encryption and does not protect secrets shipped inside a client.
 
 ---
 
@@ -26,16 +26,19 @@ proteus/
 ├── configs/
 │   └── python.toml                 # example build
 ├── examples/python/input/app.py
-├── bridge/                         # Node.js/Babel JavaScript backend
+├── bridge/                         # external backends
 │   ├── obfuscate.js                # JSON bridge + long-lived --server mode
 │   ├── package.json
-│   └── package-lock.json
+│   ├── package-lock.json
+│   └── csharp/                     # Roslyn source renamer (built with the SDK)
 ├── packaging/
+│   ├── build.py                    # cross-platform release driver
 │   ├── gui_entry.py                # PyInstaller entry point
 │   ├── cli_entry.py
 │   ├── bundle_node.py              # copy Node.js into packaging/vendor
-│   ├── Proteus.spec                # windowed GUI -> dist/Proteus.exe
-│   └── ProteusCLI.spec             # console CLI -> dist/ProteusCLI.exe
+│   ├── Proteus.spec                # windowed GUI executable
+│   └── ProteusCLI.spec             # console CLI executable
+├── .github/workflows/build.yml     # Windows/macOS/Linux build matrix
 ├── src/proteus/
 │   ├── cli.py                      # obfuscate / plugins / modes / gui
 │   ├── gui.py                      # Tkinter desktop front-end
@@ -44,7 +47,7 @@ proteus/
 │   │   ├── config.py               # TOML -> typed Config (+ TOML writer)
 │   │   ├── context.py              # per-file TransformContext
 │   │   ├── errors.py               # typed error hierarchy
-│   │   ├── mapping.py              # persistent, collision-checked names
+│   │   ├── mapping.py              # persistent names + comparison helper
 │   │   ├── modes.py                # safe / balanced / aggressive / maximum
 │   │   ├── pipeline.py             # discovery + parse/transform/emit + output
 │   │   ├── registry.py             # built-ins + entry points
@@ -62,15 +65,19 @@ proteus/
 │       │   ├── flatten.py          # conservative straight-line flattening
 │       │   └── util.py
 │       ├── javascript/plugin.py    # Babel bridge integration
-│       ├── java/plugin.py          # targets .class in a real implementation
-│       └── csharp/plugin.py        # Roslyn/Mono.Cecil placeholder
+│       ├── java/
+│       │   ├── plugin.py           # .class/.jar bytecode obfuscator
+│       │   └── classfile.py        # constant-pool/attribute parser + writer
+│       └── csharp/plugin.py        # persistent Roslyn tool integration
 └── tests/
     ├── test_cli.py
     ├── test_core.py
+    ├── test_csharp_plugin.py
+    ├── test_java_plugin.py
+    ├── test_javascript_plugin.py
     ├── test_modes.py
     ├── test_package.py
     ├── test_python_plugin.py
-    ├── test_javascript_plugin.py
     └── helpers.py
 ```
 
@@ -176,12 +183,13 @@ A plugin that cannot run must raise `UnsupportedLanguageError` from
 
 ## 3. Quick start
 
-### 3.1 Standalone Windows executables
+### 3.1 Standalone executables
 
-`dist\Proteus.exe` is a self-contained windowed application: it bundles the
-Python plugin, Tkinter, and the Babel bridge, so it starts without a source
-checkout, an installed package, or `PYTHONPATH`.  `dist\ProteusCLI.exe` exposes
-the same pipeline as a console program.
+`dist/Proteus` (`.exe` on Windows) is a self-contained windowed application: it
+bundles Tkinter, the JavaScript bridge, and the built-in plugins, so it starts
+without a source checkout, an installed package, or `PYTHONPATH`.
+`dist/ProteusCLI` exposes the same pipeline as a console program.  The same
+specs build on Windows, macOS, and Linux.
 
 ```powershell
 .\dist\Proteus.exe
@@ -191,12 +199,17 @@ the same pipeline as a console program.
 
 Node.js is an external runtime requirement **only for JavaScript/TypeScript
 input**.  The executable already contains the bridge and its `node_modules`.
-When `packaging/vendor/node/node.exe` exists at build time, that runtime is
-embedded too, so the GUI and CLI work on a machine without Node.js.  Resolution
-order is: `PROTEUS_NODE`, the embedded runtime, a `node` directory beside the
-executable, `packaging/vendor/node` in a source checkout, then `PATH`.  Set
+When `packaging/vendor/node/` exists at build time, that runtime is embedded too,
+so the GUI and CLI work on a machine without Node.js.  Resolution order is:
+`PROTEUS_NODE`, the embedded runtime, a `node` directory beside the executable,
+`packaging/vendor/node` in a source checkout, then `PATH`.  Set
 `PROTEUS_BABEL_BRIDGE` to a directory containing `obfuscate.js` if you want to
 override the bundled bridge.
+
+Java inputs need a JRE only to run the obfuscated `.class`/`.jar`; the plugin
+itself is pure Python and needs no JDK at build time (the test suite uses a JDK).
+C# needs the .NET SDK to build the Roslyn bridge on first use, or a prebuilt
+`Proteus.CSharpObfuscator.dll` supplied through `PROTEUS_CSHARP_TOOL`.
 
 ### 3.2 From source
 
@@ -290,45 +303,62 @@ proteus-gui
 The window is split into a compact left sidebar and a right workspace.  The
 sidebar holds the settings you change on every build: input, output, language,
 mode, seed, mapping path, and the **Run build** / **Dry run** actions.  The
-workspace has three tabs:
+workspace has four tabs:
 
 * **Preview** — generated source with a unified diff against the original;
 * **Log** — build messages, warnings, and per-file errors;
+* **History** — the last 30 builds (dry runs included) with their language,
+  mode, status, output path, and mapping path;
 * **Settings** — config load/save, profiles, recent configs, pass selection, and
   per-plugin options (rename, strings, opaque, flatten, validation).
 
 A **Mapping viewer** opens from the sidebar or the Log tab.  It lists every
 `original -> generated` decision, filters across all columns, copies a generated
-name, and exports the table as JSON or Excel-friendly CSV.  The mapping is a
-build secret: exports are for debugging and audits, not for shipping.
+name, and exports the table as JSON or Excel-friendly CSV.  Its **Compare…**
+button loads a second mapping and shows added, removed, and changed identifiers
+side by side; the comparison can be narrowed to changes only and exported as
+CSV.  The mapping is a build secret: exports are for debugging and audits, not
+for shipping.
+
+The **History** tab can restore the exact form state of a past build, open its
+output directory, and open its mapping (including the comparison view).  History
+entries contain settings and paths only — never generated code — and are capped
+at 30 entries.  Use **Clear history** to remove them.
 
 Builds execute in a worker thread, so the window stays responsive; log records
 and results are forwarded to the Tk event loop through a queue.  Saved GUI
 configs use absolute paths so they can be loaded from any working directory.
-Profiles, recent configs, and the last form state are stored in
+Profiles, recent configs, build history, and the last form state are stored in
 `~/.proteus/gui.json` as a small JSON document; deleting that file resets the GUI
 state.  On a headless machine the command exits with a clear "graphical display
 required" error instead of crashing.
 
 ### 3.5 Building the executables
 
-PyInstaller is the only packaging dependency:
+The cross-platform driver runs the Roslyn bridge build, Node bundling, tests, and
+both PyInstaller specs:
 
-```powershell
-python -m pip install pyinstaller
-python packaging/bundle_node.py                      # optional: embed Node.js
-python -m PyInstaller --clean --noconfirm packaging/Proteus.spec
-python -m PyInstaller --clean --noconfirm packaging/ProteusCLI.spec
+```bash
+python -m pip install -e ".[build]"
+python packaging/build.py
+# optional flags:
+python packaging/build.py --only cli --skip-tests --no-node
 ```
 
-The specs copy the whole `bridge/` directory (including `node_modules`) into the
-one-file archive and add hidden imports for every built-in plugin, because the
-registry loads plugins dynamically with `importlib`.  When
-`packaging/vendor/node/` exists, it is embedded as `node/`; run
-`python packaging/bundle_node.py` to copy the Node.js found on `PATH` (the vendor
-directory is gitignored because the runtime is large).  The GUI executable is
-windowed (`console=False`); the CLI executable keeps a console.  Neither one
-bundles the Java or .NET toolchains.
+`packaging/build.py` builds `bridge/csharp/bin` when the .NET SDK and its Roslyn
+assemblies are present, then runs `packaging/bundle_node.py`, the test suite, and
+PyInstaller.  The result is `dist/Proteus` and `dist/ProteusCLI` (`.exe` on
+Windows).  The specs copy the whole `bridge/` directory (including
+`node_modules`) into the one-file archive and add hidden imports for every
+built-in plugin, because the registry loads plugins dynamically with
+`importlib`.  When `packaging/vendor/node/` exists, it is embedded as `node/`.
+The vendor and Roslyn output directories are gitignored, so a release build
+recreates them.
+
+The GitHub Actions workflow (`.github/workflows/build.yml`) runs the same driver
+on Windows, macOS, and Linux with JDK 17, Node.js 20, and .NET 8, then uploads
+the executables as artifacts.  Neither executable bundles the Java or .NET
+toolchains.
 
 ---
 
@@ -507,18 +537,85 @@ when `packaging/bundle_node.py` ran before the build.  Set
 `PROTEUS_BABEL_BRIDGE` to override the bridge directory (for example when testing
 a modified bridge).
 
-### Java
+### Java (implemented, bytecode)
 
-Target compiled `.class` files with ASM (or a JVM agent).  Renaming must update
-the constant pool, descriptors, signatures, stack-map frames, and reflection
-metadata.  Source-level regex rewriting is not acceptable.  Keep a separate
-mapping if readable stack traces are required.
+The Java plugin consumes compiled `.class` files and `.jar` archives, not source
+code.  `java/classfile.py` implements the parts of the JVM class-file format that
+renaming needs (constant pool, fields, methods, attributes, `EnclosingMethod`,
+`MethodParameters`, `LocalVariableTable`) and preserves every unknown attribute
+byte-for-byte.  It never rewrites instruction offsets, so a renamed class is
+structurally identical to the original.
 
-### C#
+`rename` renames **private fields and private methods** and updates the constant
+pool references that point at them, including references from nestmates and
+helper classes in the same build.  `rename.locals = true` additionally renames
+debug-only local and parameter names.  The following are deliberately skipped:
 
-Use Roslyn (`Microsoft.CodeAnalysis`) for source or Mono.Cecil for assemblies.
-Preprocessor directives, partial classes, expression trees, and `nameof`
-require semantic-model awareness.
+* public, protected, and package-private members (external call sites);
+* constructors, `<clinit>`, and names containing `$` or `<`;
+* classes implementing `java.io.Serializable`, records, `module-info`, and
+  classes with nest attributes;
+* members carrying runtime-visible/invisible annotations;
+* native methods;
+* `main` (and any names listed in `rename.preserve`).
+
+Example:
+
+```toml
+[project]
+language = "java"
+passes = ["rename"]
+
+[java.rename]
+members = "private"   # or "none"
+locals = false
+preserve = ["main"]
+```
+
+`members = "package"` is intentionally rejected: package-wide renaming needs
+whole-program hierarchy analysis to stay sound.  Java supports only the `rename`
+pass; modes that require strings/opaque/flatten raise `UnsupportedPassError`.
+
+### C# (implemented, Roslyn source)
+
+The C# plugin drives a small .NET tool built from the Roslyn assemblies that ship
+inside the .NET SDK, so no NuGet download is required.  The tool keeps a semantic
+model, which makes renaming reference-safe across scopes, shadowing, `var`,
+tuples, pattern variables, query clauses, local functions, and object
+initializers.
+
+Default `rename` renames local variables, query variables, local functions, and
+parameters of non-public members.  `rename.members = true` additionally renames
+private fields and private methods.  The following are skipped:
+
+* public/protected/internal parameters (named-argument call sites);
+* record types, partial types, and compiler-generated symbols;
+* the static entry point `Main`;
+* `nameof(...)` arguments, whose value is the source spelling;
+* names listed in `rename.preserve` (default `["value"]`).
+
+```toml
+[project]
+language = "csharp"
+passes = ["rename"]
+
+[csharp.rename]
+locals = true
+parameters = true
+members = false
+preserve = ["value"]
+```
+
+The tool is discovered from `PROTEUS_CSHARP_TOOL`, the bundled `bridge/csharp/bin`
+directory, or `~/.proteus/csharp`, and is rebuilt when its sources are newer.
+Set `PROTEUS_DOTNET` to select a specific `dotnet` executable and
+`PROTEUS_ROSLYN_DIR` to point at an SDK `Roslyn/bincore` directory.  The build
+process is long-lived (one process per build, NDJSON per file), mirroring the
+JavaScript bridge.  C# supports only the `rename` pass.
+
+Reflection, serialization attributes, XAML/designer wiring, and `nameof`-based
+protocols still observe original member names; enable `members` only for code
+you control end to end.
 
 ---
 
@@ -545,8 +642,10 @@ The repository test suite includes execution-equivalence tests for renaming,
 closures, `nonlocal`, comprehensions, string protocol exclusions, opaque
 predicates, flattening, determinism, and mapping persistence.  It also covers
 package-wide import rewriting, both string codecs, JavaScript execution through
-the Babel bridge, TOML round-trips, mode presets, and the CLI.  JavaScript tests
-skip automatically when Node.js or `bridge/node_modules` is unavailable.
+the Babel bridge, Java `.class`/`.jar` round-trips and execution, C# Roslyn
+renaming and execution, mapping comparison, TOML round-trips, mode presets, and
+the CLI.  JavaScript, Java, and C# tests skip automatically when Node.js, a JDK,
+or the .NET SDK is unavailable.
 
 ```bash
 # PowerShell
@@ -577,16 +676,22 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 * HMAC-SHA256 and XOR string codecs are reversible obfuscation, not encryption;
   the mapping and seed are build secrets.
 * JavaScript requires Node.js on `PATH` unless the executable was built with
-  `packaging/bundle_node.py`; the Java and C# plugins are explicit placeholders.
+  `packaging/bundle_node.py`.
+* Java renames only private bytecode members plus optional debug names.  Public
+  API names, class names, reflection lookups, and serialization are preserved by
+  skipping them, which also limits how much obfuscation Java receives.
+* C# renames source-level locals/parameters and (opt-in) private members.  It is
+  not an assembly rewriter: the project must be rebuilt after obfuscation, and
+  reflection/serialization/XAML lookups still see original names.
 * JavaScript flattening is conservative and applies only to straight-line
   function bodies.
 * Selecting a mode in the GUI resets the pass checkboxes and option fields to the
   preset; it does not merge your previous edits.  The TOML `mode` key is a
   baseline and explicit values still override it.
 * The GUI preview shows generated source and a diff; the mapping viewer is
-  read-only and exports a snapshot of the current mapping file.  Profiles store
-  form settings, not produced output; review the diff and run the validation
-  command before publishing a build.
+  read-only (with JSON/CSV export and file-to-file comparison).  Profiles and
+  history store form settings and paths, not produced output; review the diff and
+  run the validation command before publishing a build.
 
 ---
 

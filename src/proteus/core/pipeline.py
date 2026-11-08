@@ -224,6 +224,15 @@ class ObfuscationPipeline:
         if not isinstance(emitted, EmittedUnit):
             raise TransformError("plugin.emit() must return EmittedUnit")
 
+        payload = (
+            emitted.data
+            if emitted.data is not None
+            else emitted.text.encode(emitted.encoding)
+        )
+        preview_text = (
+            emitted.preview if emitted.preview is not None else emitted.text
+        )
+
         if cfg.validation.compile:
             try:
                 plugin.validate(emitted, unit, ctx)
@@ -238,15 +247,15 @@ class ObfuscationPipeline:
         if not cfg.dry_run:
             target = self._target_for(unit)
             target.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(target, emitted.text.encode(emitted.encoding))
+            self._atomic_write(target, payload)
 
         return FileResult(
             source=unit.path,
             output=target,
-            output_bytes=len(emitted.text.encode(emitted.encoding)),
+            output_bytes=len(payload),
             passes=cfg.passes,
             metadata={"warnings": ctx.warnings},
-            preview=emitted.text if cfg.collect_previews else None,
+            preview=preview_text if cfg.collect_previews else None,
         )
 
     def _make_context(

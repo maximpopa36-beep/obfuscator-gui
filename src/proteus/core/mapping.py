@@ -14,6 +14,7 @@ import json
 import keyword
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -46,6 +47,98 @@ def mapping_entries(
         language, namespace, kind, original = parts
         entries.append((language, namespace, kind, original, generated))
     return sorted(entries, key=lambda item: (item[0], item[1], item[3]))
+
+
+@dataclass(frozen=True, slots=True)
+class MappingChange:
+    """One identifier's state when comparing two mapping files.
+
+    ``status`` is ``added`` (only in the newer mapping), ``removed`` (only in
+    the older one), ``changed`` (same identifier, different generated name),
+    or ``same``.
+    """
+
+    status: str
+    language: str
+    namespace: str
+    kind: str
+    original: str
+    before: str | None
+    after: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MappingComparison:
+    before_seed: str
+    after_seed: str
+    changes: tuple[MappingChange, ...]
+
+    def status(self) -> str:
+        return "identical" if not any(
+            change.status != "same" for change in self.changes
+        ) else "different"
+
+    def counts(self) -> dict[str, int]:
+        result = {"added": 0, "removed": 0, "changed": 0, "same": 0}
+        for change in self.changes:
+            result[change.status] += 1
+        return result
+
+
+def compare_mappings(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> MappingComparison:
+    """Compare two persisted mapping payloads identifier by identifier.
+
+    The comparison intentionally keys on ``(language, namespace, kind,
+    original)``.  Two builds with different seeds therefore show every renamed
+    identifier as ``changed`` while removed files show as ``removed``.
+    """
+
+    before_entries = {
+        (language, namespace, kind, original): generated
+        for language, namespace, kind, original, generated in mapping_entries(before)
+    }
+    after_entries = {
+        (language, namespace, kind, original): generated
+        for language, namespace, kind, original, generated in mapping_entries(after)
+    }
+
+    changes: list[MappingChange] = []
+    for key in sorted(set(before_entries) | set(after_entries)):
+        old = before_entries.get(key)
+        new = after_entries.get(key)
+        if old is None:
+            status = "added"
+        elif new is None:
+            status = "removed"
+        elif old != new:
+            status = "changed"
+        else:
+            status = "same"
+        language, namespace, kind, original = key
+        changes.append(
+            MappingChange(
+                status=status,
+                language=language,
+                namespace=namespace,
+                kind=kind,
+                original=original,
+                before=old,
+                after=new,
+            )
+        )
+
+    return MappingComparison(
+        before_seed=_seed_of(before),
+        after_seed=_seed_of(after),
+        changes=tuple(changes),
+    )
+
+
+def _seed_of(payload: Mapping[str, Any]) -> str:
+    seed = payload.get("seed")
+    return seed if isinstance(seed, str) else ""
 
 
 class NameMapping:

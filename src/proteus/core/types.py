@@ -29,12 +29,20 @@ class SourceUnit:
 
 @dataclass(frozen=True, slots=True)
 class EmittedUnit:
-    """The result of ``Obfuscator.emit``."""
+    """The result of ``Obfuscator.emit``.
 
-    text: str
+    Source plugins return text; bytecode plugins (Java class files, .NET
+    assemblies) return raw ``data`` so the pipeline never round-trips binary
+    output through a text encoding.  ``preview`` lets a binary plugin provide a
+    human-readable summary for the GUI.
+    """
+
+    text: str = ""
     # Plugins normally emit UTF-8.  Kept explicit so the pipeline can grow
     # support for languages that require a different output encoding.
     encoding: str = "utf-8"
+    data: bytes | None = None
+    preview: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

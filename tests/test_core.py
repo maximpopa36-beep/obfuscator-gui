@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,9 +15,15 @@ from proteus.core.errors import (
     UnsupportedLanguageError,
     UnsupportedPassError,
 )
-from proteus.core.mapping import NameMapping, mapping_entries
+from proteus.core.mapping import (
+    NameMapping,
+    compare_mappings,
+    mapping_entries,
+)
 from proteus.core.pipeline import ObfuscationPipeline
-from proteus.core.registry import default_registry
+from proteus.core.registry import PluginRegistry, default_registry
+from proteus.core.types import EmittedUnit, SourceUnit
+from proteus.plugins.base import Obfuscator
 
 APP = '''"""pipeline app"""
 __all__ = ["main"]
@@ -37,13 +44,18 @@ class RegistryTests(unittest.TestCase):
         registry = default_registry()
         descriptions = {item.language: item for item in registry.describe()}
         self.assertTrue(descriptions["python"].supported)
-        self.assertFalse(descriptions["java"].supported)
-        self.assertIn("not supported", descriptions["java"].reason or "")
+        self.assertTrue(descriptions["javascript"].supported)
+        self.assertTrue(descriptions["java"].supported)
+        csharp = descriptions["csharp"]
+        if shutil.which("dotnet") or shutil.which("dotnet.exe"):
+            self.assertTrue(csharp.supported, csharp.reason)
+        else:
+            self.assertFalse(csharp.supported)
+            self.assertIn("not supported", csharp.reason or "")
 
     def test_unknown_and_unsupported_languages(self) -> None:
         registry = default_registry()
-        with self.assertRaises(UnsupportedLanguageError):
-            registry.create("java")
+        self.assertEqual(registry.create("java").language, "java")
         with self.assertRaises(UnsupportedLanguageError):
             registry.create("cobol")
 
@@ -85,6 +97,54 @@ class MappingTests(unittest.TestCase):
 
         with self.assertRaises(MappingError):
             mapping_entries({"version": 1, "seed": "seed"})
+
+    def test_compares_mappings_by_identifier(self) -> None:
+        before = {
+            "version": 1,
+            "seed": "seed-a",
+            "names": {
+                "python\x1fmod\x1flocal\x1fkeep": "_0x1",
+                "python\x1fmod\x1flocal\x1fchange": "_0x2",
+                "python\x1fmod\x1flocal\x1fonly_old": "_0x3",
+            },
+        }
+        after = {
+            "version": 1,
+            "seed": "seed-b",
+            "names": {
+                "python\x1fmod\x1flocal\x1fkeep": "_0x1",
+                "python\x1fmod\x1flocal\x1fchange": "_0x9",
+                "python\x1fmod\x1flocal\x1fonly_new": "_0x4",
+            },
+        }
+        comparison = compare_mappings(before, after)
+        self.assertEqual(comparison.before_seed, "seed-a")
+        self.assertEqual(comparison.after_seed, "seed-b")
+        self.assertEqual(comparison.status(), "different")
+        self.assertEqual(
+            comparison.counts(),
+            {"added": 1, "removed": 1, "changed": 1, "same": 1},
+        )
+        statuses = {change.original: change.status for change in comparison.changes}
+        self.assertEqual(
+            statuses,
+            {
+                "keep": "same",
+                "change": "changed",
+                "only_old": "removed",
+                "only_new": "added",
+            },
+        )
+
+    def test_identical_mappings_compare_cleanly(self) -> None:
+        mapping = NameMapping("seed")
+        mapping.mangle(
+            language="python", namespace="mod", original="value", kind="local"
+        )
+        payload = mapping.as_dict()
+        comparison = compare_mappings(payload, payload)
+        self.assertEqual(comparison.status(), "identical")
+        self.assertEqual(comparison.counts()["same"], 1)
 
 
 class ConfigTests(unittest.TestCase):
@@ -232,6 +292,43 @@ class PipelineTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 ObfuscationPipeline(config).run()
+
+    def test_binary_emit_writes_raw_bytes_and_preview(self) -> None:
+        class BinaryPlugin(Obfuscator):
+            language = "binary"
+            extensions = (".bin",)
+            capabilities = frozenset({"rename"})
+
+            def parse(self, unit: SourceUnit, ctx):
+                return unit.raw
+
+            def transform(self, tree, unit: SourceUnit, ctx):
+                return tree + b"\x00\xff"
+
+            def emit(self, tree, unit: SourceUnit, ctx):
+                return EmittedUnit(
+                    data=tree, preview=f"binary {len(tree)} bytes"
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "src"
+            source.mkdir()
+            (source / "app.bin").write_bytes(b"\x01\x02")
+            registry = PluginRegistry()
+            registry.register(BinaryPlugin)
+            config = Config(
+                input=source,
+                output=root / "dist",
+                language="binary",
+                passes=("rename",),
+                seed="binary-seed",
+                collect_previews=True,
+            )
+            result = ObfuscationPipeline(config, registry=registry).run()
+            self.assertEqual((root / "dist" / "app.bin").read_bytes(), b"\x01\x02\x00\xff")
+            self.assertEqual(result.files[0].output_bytes, 4)
+            self.assertEqual(result.files[0].preview, "binary 4 bytes")
 
 
 if __name__ == "__main__":

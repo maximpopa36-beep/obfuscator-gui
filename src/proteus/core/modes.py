@@ -8,7 +8,7 @@ one-click starting point without making the configuration system opaque.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -26,10 +26,25 @@ class ModePreset:
     risk: str
     passes: tuple[str, ...]
     plugin_options: Mapping[str, Any]
+    language_options: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     @property
     def options(self) -> dict[str, Any]:
         return copy.deepcopy(dict(self.plugin_options))
+
+    def options_for(self, language: str) -> dict[str, Any]:
+        """Return the preset baseline for one language.
+
+        ``plugin_options`` is the Python baseline (historically the only one).
+        Other languages receive their own options, or an empty table when the
+        preset has nothing language-specific to add.  This keeps Python-shaped
+        keys such as ``module_symbols`` out of the Java and C# plugins, which
+        reject unknown options instead of silently ignoring them.
+        """
+
+        if language == "python":
+            return self.options
+        return copy.deepcopy(dict(self.language_options.get(language, {})))
 
 
 def _preset(
@@ -64,6 +79,39 @@ def _preset(
                 "strings": {"min_length": strings_min_length, "codec": "hmac"},
                 "opaque": {"probability": opaque_probability},
                 "flatten": {"min_statements": flatten_min_statements},
+            }
+        ),
+        language_options=MappingProxyType(
+            {
+                "javascript": MappingProxyType(
+                    {
+                        "rename": {
+                            "preserve": ["main"],
+                            "preserve_patterns": ["__*__"],
+                        },
+                        "strings": {"min_length": strings_min_length},
+                        "opaque": {"probability": opaque_probability},
+                        "flatten": {"min_statements": flatten_min_statements},
+                    }
+                ),
+                "java": MappingProxyType(
+                    {
+                        "rename": {
+                            "members": "private",
+                            "preserve": ["main"],
+                        }
+                    }
+                ),
+                "csharp": MappingProxyType(
+                    {
+                        "rename": {
+                            "locals": True,
+                            "parameters": True,
+                            "members": name in ("aggressive", "maximum"),
+                            "preserve": ["value"],
+                        }
+                    }
+                ),
             }
         ),
     )
@@ -157,9 +205,11 @@ def apply_mode(
 
     preset = get_mode(mode)
     if merge_config:
-        options = deep_merge(preset.plugin_options, config.plugin_options)
+        options = deep_merge(
+            preset.options_for(config.language), config.plugin_options
+        )
     else:
-        options = preset.options
+        options = preset.options_for(config.language)
     return replace(
         config,
         mode=preset.name,

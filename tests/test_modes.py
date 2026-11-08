@@ -58,14 +58,14 @@ class ModePresetTests(unittest.TestCase):
 
 
 class ConfigModeLoadingTests(unittest.TestCase):
-    def _project(self, root: Path, body: str) -> Path:
+    def _project(self, root: Path, body: str, language: str = "python") -> Path:
         (root / "src").mkdir()
         config_path = root / "proteus.toml"
         config_path.write_text(
             "[project]\n"
             'input = "src"\n'
             'output = "dist"\n'
-            'language = "python"\n' + body,
+            f'language = "{language}"\n' + body,
             encoding="utf-8",
         )
         return config_path
@@ -93,6 +93,21 @@ class ConfigModeLoadingTests(unittest.TestCase):
             self.assertEqual(config.passes, ("rename",))
             self.assertEqual(config.plugin_options["strings"]["min_length"], 7)
             self.assertEqual(config.plugin_options["rename"]["module_symbols"], False)
+
+    def test_non_python_languages_get_their_own_mode_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = Config.load(self._project(root, "", language="java"))
+            self.assertEqual(config.mode, "balanced")
+            self.assertNotIn("module_symbols", config.plugin_options["rename"])
+            self.assertEqual(config.plugin_options["rename"]["members"], "private")
+            self.assertNotIn("strings", config.plugin_options)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = Config.load(self._project(root, "", language="csharp"))
+            self.assertNotIn("strings", config.plugin_options)
+            self.assertFalse(config.plugin_options["rename"]["members"])
 
     def test_unknown_mode_is_rejected_while_loading(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

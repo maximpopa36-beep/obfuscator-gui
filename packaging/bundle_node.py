@@ -4,7 +4,8 @@ Usage (from the project root):
 
     python packaging/bundle_node.py
 
-The resulting ``packaging/vendor/node/node.exe`` is copied into the one-file
+The resulting ``packaging/vendor/node/node.exe`` (Windows) or
+``packaging/vendor/node/node`` (macOS/Linux) is copied into the one-file
 executables, so the JavaScript plugin no longer depends on Node.js being on PATH.
 The vendor directory is intentionally ignored by git because the runtime is
 large; run this script before building the executables.

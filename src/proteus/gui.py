@@ -23,13 +23,14 @@ import sys
 import threading
 import traceback
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, Mapping
 
 from .core.config import Config, ValidationConfig
 from .core.errors import ConfigError, ProteusError
-from .core.mapping import mapping_entries
+from .core.mapping import compare_mappings, mapping_entries
 from .core.modes import ModePreset, get_mode, mode_names
 from .core.pipeline import ObfuscationPipeline
 from .core.registry import PluginDescription, default_registry
@@ -42,6 +43,7 @@ PASS_LABELS = {
     "strings": "String encryption (HMAC-SHA256 / XOR)",
 }
 RECENT_LIMIT = 10
+HISTORY_LIMIT = 30
 PROFILE_VERSION = 1
 
 BG = "#eef2f7"
@@ -84,6 +86,7 @@ class ProteusGUI:
         self._widgets_to_lock: list[tk.Widget] = []
         self._previews: dict[str, tuple[Path, str]] = {}
         self._last_mapping_path: Path | None = None
+        self._active_state: dict[str, Any] | None = None
         self._state_path = Path.home() / ".proteus" / "gui.json"
         self._state = self._load_state()
 
@@ -116,6 +119,8 @@ class ProteusGUI:
         self.pass_vars = {name: tk.BooleanVar(value=False) for name in PASS_ORDER}
 
         self.rename_locals_var = tk.BooleanVar(value=True)
+        self.rename_parameters_var = tk.BooleanVar(value=True)
+        self.rename_members_var = tk.BooleanVar(value=False)
         self.rename_module_symbols_var = tk.BooleanVar(value=False)
         self.rename_module_variables_var = tk.BooleanVar(value=False)
         self.rename_skip_dynamic_var = tk.BooleanVar(value=True)
@@ -359,14 +364,18 @@ class ProteusGUI:
         notebook.pack(fill="both", expand=True)
         preview_tab = ttk.Frame(notebook, padding=10)
         log_tab = ttk.Frame(notebook, padding=10)
+        history_tab = ttk.Frame(notebook, padding=10)
         settings_tab = ttk.Frame(notebook, padding=10)
         notebook.add(preview_tab, text="Preview")
         notebook.add(log_tab, text="Log")
+        notebook.add(history_tab, text="History")
         notebook.add(settings_tab, text="Settings")
         self.right_notebook = notebook
         self.preview_tab = preview_tab
+        self.history_tab = history_tab
         self._build_preview(preview_tab)
         self._build_log(log_tab)
+        self._build_history(history_tab)
         self._build_settings(settings_tab)
 
     def _build_settings(self, parent: ttk.Frame) -> None:
@@ -542,20 +551,30 @@ class ProteusGUI:
             text="Skip modules using eval/exec/globals/locals/vars",
             variable=self.rename_skip_dynamic_var,
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Rename private fields/methods (Java, C#)",
+            variable=self.rename_members_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Rename parameters (C#)",
+            variable=self.rename_parameters_var,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
 
-        ttk.Label(rename_box, text="Preserve names").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Label(rename_box, text="Preserve names").grid(row=6, column=0, sticky="w", pady=4)
         ttk.Entry(rename_box, textvariable=self.rename_preserve_var).grid(
-            row=4, column=1, sticky="ew", padx=(6, 0), pady=4
+            row=6, column=1, sticky="ew", padx=(6, 0), pady=4
         )
         ttk.Label(rename_box, text="Preserve patterns").grid(
-            row=5, column=0, sticky="w", pady=4
+            row=7, column=0, sticky="w", pady=4
         )
         ttk.Entry(rename_box, textvariable=self.rename_patterns_var).grid(
-            row=5, column=1, sticky="ew", padx=(6, 0), pady=4
+            row=7, column=1, sticky="ew", padx=(6, 0), pady=4
         )
         ttk.Label(
             rename_box, text="Comma-separated.  Patterns use shell globs.", foreground="#555555"
-        ).grid(row=6, column=0, columnspan=2, sticky="w")
+        ).grid(row=8, column=0, columnspan=2, sticky="w")
 
         strings_box = ttk.LabelFrame(tab, text="Strings", padding=10)
         strings_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
@@ -667,6 +686,245 @@ class ProteusGUI:
         self.log_text.tag_configure("error", foreground="#ff7b72")
         self.log_text.tag_configure("success", foreground="#7ee787")
 
+    def _build_history(self, parent: ttk.Frame) -> None:
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x", pady=(0, 8))
+        ttk.Button(
+            toolbar,
+            text="Load settings",
+            style="Ghost.TButton",
+            command=self._history_load,
+        ).pack(side="left")
+        ttk.Button(
+            toolbar,
+            text="Open output",
+            style="Ghost.TButton",
+            command=self._history_open_output,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar,
+            text="View mapping",
+            style="Ghost.TButton",
+            command=self._history_view_mapping,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar,
+            text="Clear history",
+            style="Ghost.TButton",
+            command=self._history_clear,
+        ).pack(side="right")
+
+        columns = ("time", "language", "mode", "status", "files", "output")
+        headings = {
+            "time": "When",
+            "language": "Language",
+            "mode": "Mode",
+            "status": "Status",
+            "files": "Files",
+            "output": "Output",
+        }
+        widths = {
+            "time": 130,
+            "language": 90,
+            "mode": 100,
+            "status": 90,
+            "files": 55,
+            "output": 280,
+        }
+        frame = tk.Frame(
+            parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for column in columns:
+            tree.heading(column, text=headings[column])
+            tree.column(
+                column,
+                width=widths[column],
+                stretch=column == "output",
+            )
+        tree.tag_configure("failed", foreground="#b00020")
+        tree.tag_configure("dry", foreground="#7a4b00")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        tree.bind("<Double-1>", lambda _event: self._history_load())
+        self.history_tree = tree
+
+        ttk.Label(
+            parent,
+            text=(
+                "History stores build settings and paths only (no generated code). "
+                "Load settings restores the exact form state of a past build."
+            ),
+            style="Subtitle.TLabel",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+        self._refresh_history()
+
+    def _refresh_history(self) -> None:
+        if not hasattr(self, "history_tree"):
+            return
+        tree = self.history_tree
+        tree.delete(*tree.get_children())
+        history = self._state.get("history", [])
+        if not isinstance(history, list):
+            return
+        for index, entry in enumerate(history):
+            if not isinstance(entry, Mapping):
+                continue
+            status = str(entry.get("status", "ok"))
+            if entry.get("dry_run"):
+                tag = "dry"
+                label = "dry run"
+            elif status == "failed":
+                tag = "failed"
+                label = "failed"
+            else:
+                tag = ""
+                label = "ok"
+            files = entry.get("files")
+            files_label = (
+                f"{files} file(s)"
+                if isinstance(files, int)
+                else "-"
+            )
+            tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(
+                    entry.get("time", ""),
+                    entry.get("language", ""),
+                    entry.get("mode", "") or "custom",
+                    label,
+                    files_label,
+                    entry.get("output", ""),
+                ),
+                tags=(tag,) if tag else (),
+            )
+
+    def _history_entry(self) -> Mapping[str, Any] | None:
+        if not hasattr(self, "history_tree"):
+            return None
+        selection = self.history_tree.selection()
+        if not selection:
+            messagebox.showinfo(
+                "Build history", "Select a build in the history list first."
+            )
+            return None
+        history = self._state.get("history", [])
+        try:
+            entry = history[int(selection[0])]
+        except (IndexError, TypeError, ValueError):
+            return None
+        return entry if isinstance(entry, Mapping) else None
+
+    def _history_load(self) -> None:
+        entry = self._history_entry()
+        if entry is None:
+            return
+        state = entry.get("state")
+        if not isinstance(state, Mapping):
+            messagebox.showinfo(
+                "Build history", "This history entry has no saved settings."
+            )
+            return
+        try:
+            self._apply_state(state)
+        except (KeyError, TypeError, ValueError) as exc:
+            messagebox.showerror("Cannot load build settings", str(exc))
+            return
+        self._update_language_info()
+        self._append_log(
+            "Loaded build settings from "
+            f"{entry.get('time', 'history')}."
+        )
+
+    def _history_open_output(self) -> None:
+        entry = self._history_entry()
+        if entry is None:
+            return
+        raw = entry.get("output")
+        if not isinstance(raw, str) or not raw:
+            return
+        path = Path(raw).expanduser()
+        if not path.is_dir():
+            messagebox.showinfo(
+                "Output folder",
+                f"The output directory from this build no longer exists:\n{path}",
+            )
+            return
+        _open_in_file_manager(path)
+
+    def _history_view_mapping(self) -> None:
+        entry = self._history_entry()
+        if entry is None:
+            return
+        raw = entry.get("mapping")
+        if not isinstance(raw, str) or not raw:
+            messagebox.showinfo(
+                "Mapping viewer", "This build did not write a mapping file."
+            )
+            return
+        path = Path(raw).expanduser()
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, Mapping):
+                raise ValueError("the mapping file must contain a JSON object")
+            entries = mapping_entries(payload)
+        except FileNotFoundError:
+            messagebox.showinfo("Mapping viewer", f"Mapping file not found:\n{path}")
+            return
+        except (OSError, ValueError, ProteusError) as exc:
+            messagebox.showerror("Cannot read mapping", str(exc))
+            return
+        _MappingWindow(self.root, path, entries, payload)
+
+    def _history_clear(self) -> None:
+        if not self._state.get("history"):
+            return
+        if not messagebox.askyesno(
+            "Build history", "Remove all build history entries?"
+        ):
+            return
+        self._state["history"] = []
+        self._save_state()
+        self._refresh_history()
+
+    def _record_history(
+        self, result: Any, config: Config | None, status: str
+    ) -> None:
+        entry = {
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "language": result.language if result is not None else (
+                config.language if config else ""
+            ),
+            "mode": config.mode if config else None,
+            "passes": list(config.passes) if config else [],
+            "dry_run": bool(result.dry_run) if result is not None else False,
+            "status": status,
+            "files": len(result.files) if result is not None else 0,
+            "errors": len(result.errors) if result is not None else 0,
+            "seed": result.seed if result is not None else "",
+            "output": str(config.output) if config else "",
+            "mapping": (
+                str(result.mapping_path)
+                if result is not None and result.mapping_path is not None
+                else (str(config.mapping) if config and config.mapping else "")
+            ),
+            "state": self._active_state or self._form_state(),
+        }
+        history = self._state.get("history")
+        if not isinstance(history, list):
+            history = []
+        history.insert(0, entry)
+        self._state["history"] = history[:HISTORY_LIMIT]
+        self._save_state()
+        self._refresh_history()
+
     def _build_preview(self, parent: ttk.Frame) -> None:
         toolbar = ttk.Frame(parent)
         toolbar.pack(fill="x", pady=(0, 6))
@@ -719,6 +977,7 @@ class ProteusGUI:
             "version": PROFILE_VERSION,
             "profiles": {},
             "recent": [],
+            "history": [],
             "last": None,
         }
         try:
@@ -743,11 +1002,18 @@ class ProteusGUI:
             if isinstance(recent_raw, list)
             else []
         )
+        history_raw = raw.get("history")
+        history = (
+            [dict(item) for item in history_raw if isinstance(item, Mapping)]
+            if isinstance(history_raw, list)
+            else []
+        )
         last = raw.get("last")
         return {
             "version": PROFILE_VERSION,
             "profiles": profiles,
             "recent": recent[:RECENT_LIMIT],
+            "history": history[:HISTORY_LIMIT],
             "last": dict(last) if isinstance(last, Mapping) else None,
         }
 
@@ -775,6 +1041,8 @@ class ProteusGUI:
             "passes": [name for name in PASS_ORDER if self.pass_vars[name].get()],
             "rename": {
                 "locals": self.rename_locals_var.get(),
+                "parameters": self.rename_parameters_var.get(),
+                "members": self.rename_members_var.get(),
                 "module_symbols": self.rename_module_symbols_var.get(),
                 "module_variables": self.rename_module_variables_var.get(),
                 "skip_dynamic_modules": self.rename_skip_dynamic_var.get(),
@@ -817,6 +1085,8 @@ class ProteusGUI:
 
         rename = _table(state, "rename")
         _set_bool(rename, "locals", self.rename_locals_var)
+        _set_bool(rename, "parameters", self.rename_parameters_var)
+        _set_bool(rename, "members", self.rename_members_var)
         _set_bool(rename, "module_symbols", self.rename_module_symbols_var)
         _set_bool(rename, "module_variables", self.rename_module_variables_var)
         _set_bool(rename, "skip_dynamic_modules", self.rename_skip_dynamic_var)
@@ -1110,6 +1380,8 @@ class ProteusGUI:
             return
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, Mapping):
+                raise ValueError("the mapping file must contain a JSON object")
             entries = mapping_entries(payload)
         except FileNotFoundError:
             messagebox.showinfo(
@@ -1119,7 +1391,7 @@ class ProteusGUI:
         except (OSError, ValueError, ProteusError) as exc:
             messagebox.showerror("Cannot read mapping", str(exc))
             return
-        _MappingWindow(self.root, path, entries)
+        _MappingWindow(self.root, path, entries, payload)
 
     def _open_output(self) -> None:
         raw = self.output_var.get().strip()
@@ -1135,12 +1407,7 @@ class ProteusGUI:
             )
             return
         try:
-            if sys.platform == "win32":
-                os.startfile(str(path))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
-            else:
-                subprocess.Popen(["xdg-open", str(path)])
+            _open_in_file_manager(path)
         except OSError as exc:
             messagebox.showerror("Cannot open folder", str(exc))
 
@@ -1233,6 +1500,17 @@ class ProteusGUI:
         passes = tuple(name for name in PASS_ORDER if self.pass_vars[name].get())
         if not passes:
             raise ConfigError("select at least one pass")
+        description = self.descriptions.get(language)
+        if description is not None:
+            passes = tuple(
+                name for name in passes if name in description.capabilities
+            )
+            if not passes:
+                raise ConfigError(
+                    f"{language} supports only: "
+                    + ", ".join(sorted(description.capabilities))
+                    + "; adjust the pass selection"
+                )
 
         mapping_raw = self.mapping_var.get().strip()
         mapping = Path(mapping_raw).expanduser().resolve() if mapping_raw else None
@@ -1240,14 +1518,16 @@ class ProteusGUI:
         config_raw = self.config_var.get().strip()
         config_path = Path(config_raw).expanduser().resolve() if config_raw else None
 
-        plugin_options = {
+        preserve = _split(self.rename_preserve_var.get())
+        preserve_patterns = _split(self.rename_patterns_var.get())
+        python_options = {
             "rename": {
                 "locals": self.rename_locals_var.get(),
                 "module_symbols": self.rename_module_symbols_var.get(),
                 "module_variables": self.rename_module_variables_var.get(),
                 "skip_dynamic_modules": self.rename_skip_dynamic_var.get(),
-                "preserve": _split(self.rename_preserve_var.get()),
-                "preserve_patterns": _split(self.rename_patterns_var.get()),
+                "preserve": preserve,
+                "preserve_patterns": preserve_patterns,
             },
             "strings": {
                 "min_length": _int_value(
@@ -1273,6 +1553,41 @@ class ProteusGUI:
                 )
             },
         }
+
+        strings_min_length = python_options["strings"]["min_length"]
+        opaque_probability = python_options["opaque"]["probability"]
+        flatten_min = python_options["flatten"]["min_statements"]
+        if language == "java":
+            plugin_options = {
+                "rename": {
+                    "members": (
+                        "private" if self.rename_members_var.get() else "none"
+                    ),
+                    "locals": self.rename_locals_var.get(),
+                    "preserve": preserve,
+                }
+            }
+        elif language == "csharp":
+            plugin_options = {
+                "rename": {
+                    "locals": self.rename_locals_var.get(),
+                    "parameters": self.rename_parameters_var.get(),
+                    "members": self.rename_members_var.get(),
+                    "preserve": preserve,
+                }
+            }
+        elif language == "javascript":
+            plugin_options = {
+                "rename": {
+                    "preserve": preserve,
+                    "preserve_patterns": preserve_patterns,
+                },
+                "strings": {"min_length": strings_min_length},
+                "opaque": {"probability": opaque_probability},
+                "flatten": {"min_statements": flatten_min},
+            }
+        else:
+            plugin_options = python_options
 
         timeout = _float_value(
             self.validation_timeout_var.get(), "validation.timeout", minimum=0.001
@@ -1344,6 +1659,7 @@ class ProteusGUI:
         config = config.with_overrides(collect_previews=True)
 
         self._active_config = config
+        self._active_state = self._form_state()
         self._running = True
         self._set_running(True)
         self.status_var.set("Running dry run..." if dry_run else "Running build...")
@@ -1397,6 +1713,9 @@ class ProteusGUI:
         self._set_running(False)
         config = self._active_config
         self._collect_previews(result, config)
+        self._record_history(
+            result, config, "failed" if result.errors else "ok"
+        )
         if result.mapping_path is not None:
             self._last_mapping_path = Path(result.mapping_path)
             if not self.mapping_var.get().strip():
@@ -1438,6 +1757,7 @@ class ProteusGUI:
     def _handle_error(self, details: str, message: str) -> None:
         self._running = False
         self._set_running(False)
+        self._record_history(None, self._active_config, "failed")
         self.status_var.set("Build failed")
         self.status_label.configure(foreground="#b00020")
         self._append_log(details.rstrip(), level=logging.ERROR)
@@ -1503,9 +1823,17 @@ class _MappingWindow:
         parent: tk.Misc,
         path: Path,
         entries: list[tuple[str, str, str, str, str]],
+        payload: Mapping[str, Any] | None = None,
     ) -> None:
         self._path = path
         self._entries = list(entries)
+        if payload is None:
+            payload = {
+                "names": {
+                    "\x1f".join(row[:4]): row[4] for row in self._entries
+                }
+            }
+        self._payload = payload
         self._filter = tk.StringVar()
 
         self.window = tk.Toplevel(parent)
@@ -1544,6 +1872,10 @@ class _MappingWindow:
         ttk.Button(
             toolbar, text="Export CSV", style="Ghost.TButton",
             command=self._export_csv,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar, text="Compare…", style="Ghost.TButton",
+            command=self._compare,
         ).pack(side="left", padx=(6, 0))
 
         body = tk.Frame(
@@ -1605,6 +1937,40 @@ class _MappingWindow:
             self.window.clipboard_clear()
             self.window.clipboard_append(str(values[4]))
         return "break"
+
+    # --------------------------------------------------------------- compare
+
+    def _compare(self) -> None:
+        filename = filedialog.askopenfilename(
+            parent=self.window,
+            title="Compare with another mapping",
+            filetypes=[("JSON mapping", "*.json"), ("All files", "*.*")],
+        )
+        if not filename:
+            return
+        other = Path(filename)
+        try:
+            payload = json.loads(other.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(
+                "Cannot read mapping", str(exc), parent=self.window
+            )
+            return
+        if not isinstance(payload, Mapping):
+            messagebox.showerror(
+                "Cannot read mapping",
+                "The mapping file must contain a JSON object.",
+                parent=self.window,
+            )
+            return
+        try:
+            comparison = compare_mappings(self._payload, payload)
+        except ProteusError as exc:
+            messagebox.showerror(
+                "Cannot compare mappings", str(exc), parent=self.window
+            )
+            return
+        _MappingCompareWindow(self.window, self._path, other, comparison)
 
     # ---------------------------------------------------------------- exports
 
@@ -1669,7 +2035,232 @@ class _MappingWindow:
         )
 
 
+class _MappingCompareWindow:
+    """Side-by-side comparison of two mapping files."""
+
+    _COLUMNS = ("status", "language", "namespace", "kind", "original", "before", "after")
+    _HEADINGS = {
+        "status": "Status",
+        "language": "Language",
+        "kind": "Kind",
+        "namespace": "Namespace",
+        "original": "Original",
+        "before": "Before",
+        "after": "After",
+    }
+    _WIDTHS = {
+        "status": 80,
+        "language": 85,
+        "kind": 95,
+        "namespace": 230,
+        "original": 170,
+        "before": 170,
+        "after": 170,
+    }
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        before_path: Path,
+        after_path: Path,
+        comparison,
+    ) -> None:
+        self._before_path = before_path
+        self._after_path = after_path
+        self._comparison = comparison
+        self._changes = list(comparison.changes)
+        self._filter = tk.StringVar()
+        self._show_only_changes = tk.BooleanVar(value=True)
+
+        self.window = tk.Toplevel(parent)
+        self.window.title("Mapping comparison")
+        self.window.geometry("1180x640")
+        self.window.minsize(760, 420)
+        self.window.configure(background=BG)
+
+        header = tk.Frame(self.window, bg=BG)
+        header.pack(fill="x", padx=16, pady=(14, 4))
+        tk.Label(
+            header,
+            text="Mapping comparison",
+            bg=BG,
+            fg=TEXT,
+            font=("Segoe UI Semibold", 15),
+        ).pack(side="left")
+        tk.Label(
+            header,
+            text=f"{before_path.name} → {after_path.name}",
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(4, 0))
+
+        counts = comparison.counts()
+        hints = []
+        if comparison.before_seed != comparison.after_seed:
+            hints.append("seeds differ")
+        tk.Label(
+            self.window,
+            text=(
+                f"{counts['added']} added · {counts['removed']} removed · "
+                f"{counts['changed']} changed · {counts['same']} unchanged"
+                + (f"  ({', '.join(hints)})" if hints else "")
+            ),
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=18, pady=(0, 8))
+
+        toolbar = ttk.Frame(self.window)
+        toolbar.pack(fill="x", padx=16, pady=(0, 8))
+        ttk.Label(toolbar, text="Filter").pack(side="left")
+        search = ttk.Entry(toolbar, textvariable=self._filter)
+        search.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        search.bind("<KeyRelease>", lambda _event: self._populate())
+        ttk.Checkbutton(
+            toolbar,
+            text="Only changes",
+            variable=self._show_only_changes,
+            command=self._populate,
+        ).pack(side="left")
+        ttk.Button(
+            toolbar,
+            text="Export CSV",
+            style="Ghost.TButton",
+            command=self._export_csv,
+        ).pack(side="left", padx=(8, 0))
+
+        body = tk.Frame(
+            self.window, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        body.pack(fill="both", expand=True, padx=16)
+        self._tree = ttk.Treeview(
+            body, columns=self._COLUMNS, show="headings", selectmode="browse"
+        )
+        for column in self._COLUMNS:
+            self._tree.heading(column, text=self._HEADINGS[column])
+            self._tree.column(column, width=self._WIDTHS[column], stretch=True)
+        self._tree.tag_configure("added", foreground="#1a7f37")
+        self._tree.tag_configure("removed", foreground="#b00020")
+        self._tree.tag_configure("changed", foreground="#9a6700")
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self._tree.yview)
+        self._tree.configure(yscrollcommand=scroll.set)
+        self._tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        footer = ttk.Frame(self.window)
+        footer.pack(fill="x", padx=16, pady=(8, 14))
+        self._count = tk.StringVar()
+        ttk.Label(
+            footer, textvariable=self._count, style="Subtitle.TLabel"
+        ).pack(side="left")
+        ttk.Button(
+            footer, text="Close", style="Ghost.TButton", command=self.window.destroy
+        ).pack(side="right")
+
+        self._populate()
+
+    def _populate(self) -> None:
+        needle = self._filter.get().strip().lower()
+        changes = self._changes
+        if self._show_only_changes.get():
+            changes = [change for change in changes if change.status != "same"]
+        rows = [
+            change
+            for change in changes
+            if not needle
+            or any(
+                needle in value.lower()
+                for value in (
+                    change.language,
+                    change.namespace,
+                    change.kind,
+                    change.original,
+                    change.before or "",
+                    change.after or "",
+                )
+            )
+        ]
+        self._tree.delete(*self._tree.get_children())
+        for change in rows:
+            self._tree.insert(
+                "",
+                "end",
+                values=(
+                    change.status,
+                    change.language,
+                    change.kind,
+                    change.namespace,
+                    change.original,
+                    change.before or "",
+                    change.after or "",
+                ),
+                tags=(change.status,) if change.status != "same" else (),
+            )
+        self._count.set(
+            f"{len(rows)} of {len(self._changes)} identifier(s)"
+            if len(rows) != len(self._changes)
+            else f"{len(self._changes)} identifier(s)"
+        )
+
+    def _export_csv(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self.window,
+            title="Export comparison as CSV",
+            defaultextension=".csv",
+            initialfile=f"{self._before_path.stem}.vs.{self._after_path.stem}.csv",
+            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if not filename:
+            return
+        try:
+            with open(filename, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(
+                    [
+                        "status",
+                        "language",
+                        "namespace",
+                        "kind",
+                        "original",
+                        "before",
+                        "after",
+                    ]
+                )
+                for change in self._changes:
+                    writer.writerow(
+                        [
+                            change.status,
+                            change.language,
+                            change.namespace,
+                            change.kind,
+                            change.original,
+                            change.before or "",
+                            change.after or "",
+                        ]
+                    )
+        except OSError as exc:
+            messagebox.showerror(
+                "Cannot export comparison", str(exc), parent=self.window
+            )
+            return
+        messagebox.showinfo(
+            "Comparison exported",
+            f"Saved {len(self._changes)} entries to\n{filename}",
+            parent=self.window,
+        )
+
+
 # --------------------------------------------------------------------- helpers
+
+
+def _open_in_file_manager(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
 
 
 def _table(options: Any, name: str) -> dict[str, Any]:

@@ -7,4 +7,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 bridge/node_modules/
+bridge/csharp/bin/
+bridge/csharp/obj/
 packaging/vendor/

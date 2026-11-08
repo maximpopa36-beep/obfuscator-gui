@@ -115,7 +115,7 @@ class Config:
             raise ConfigError(f"[{language}] must be a table")
         plugin_options: dict[str, Any] = dict(plugin_options_raw)
         if preset is not None:
-            plugin_options = deep_merge(preset.plugin_options, plugin_options)
+            plugin_options = deep_merge(preset.options_for(language), plugin_options)
 
         validation_raw = project.get("validation", raw.get("validation", {}))
         if not isinstance(validation_raw, Mapping):
