@@ -65,5 +65,19 @@ def main() -> int:
     return 1
 
 
+def wait_for_exit() -> None:
+    """Keep the console window open when the script is launched directly."""
+    try:
+        input("Press Enter to exit...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = main()
+    # Double-clicking a .py file opens a console that closes as soon as the
+    # script ends.  Wait for Enter only in an interactive console; piped input
+    # (tests, CI, `echo ... | python`) must not block.
+    if getattr(sys.stdin, "isatty", lambda: False)():
+        wait_for_exit()
+    sys.exit(exit_code)
