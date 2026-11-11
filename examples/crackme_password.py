@@ -4,6 +4,11 @@ The password is never stored in plain text.  A PBKDF2-HMAC-SHA256 digest is
 compared against the user's input, so the usual way to solve this is to study
 the obfuscated code, dump or patch the check, or run a dictionary attack.
 
+Hint: the password is a common English word from password wordlists,
+capitalized, followed by 2026 and an exclamation mark.
+Length: 13 characters.  Build a custom rule for hashcat mode 10900 (or a
+small Python loop) once you have extracted the salt and digest.
+
 Success prints a flag that proves the password was accepted.
 """
 
@@ -15,9 +20,9 @@ import sys
 
 # Salt and verifier for the password.  Both are deliberately non-secret: the
 # challenge is to find the *input* that produces the expected digest.
-SALT = bytes.fromhex("9f2c7a41d3b58e60aa14c9f27b3d8051")
+SALT = bytes.fromhex("3c9b5ed14a7f2068b3d8c1e59f4a72d0")
 ITERATIONS = 120000
-EXPECTED = "75385ea9a774cb8cd483e0fda422fa523178a4b1d0fef2de077446862d4495ed"
+EXPECTED = "f8464124366d5a5d9b00ca367be7fbdc1f50eb29d9ef534c9a12b1850e370ba4"
 
 BANNER = "=== Proteus CrackMe (Python) ==="
 PROMPT = "Enter the password: "
