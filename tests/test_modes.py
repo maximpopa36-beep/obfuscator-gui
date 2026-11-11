@@ -173,7 +173,17 @@ class ConfigPersistenceTests(unittest.TestCase):
             self.assertFalse(loaded.fail_fast)
             self.assertEqual(loaded.excludes, original.excludes)
             self.assertEqual(loaded.plugin_options["rename"], original.plugin_options["rename"])
-            self.assertEqual(loaded.plugin_options["strings"], original.plugin_options["strings"])
+            # Loading applies the aggressive preset, which fills in the
+            # string-hardening defaults missing from the file.
+            self.assertEqual(
+                loaded.plugin_options["strings"],
+                {
+                    "min_length": 3,
+                    "codec": "hmac",
+                    "chunk_size": 8,
+                    "decoder_variants": 4,
+                },
+            )
             self.assertEqual(loaded.plugin_options["opaque"], original.plugin_options["opaque"])
             self.assertEqual(loaded.plugin_options["flatten"], original.plugin_options["flatten"])
             self.assertEqual(loaded.validation, original.validation)

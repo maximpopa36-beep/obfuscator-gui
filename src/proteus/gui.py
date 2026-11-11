@@ -34,13 +34,14 @@ from .core.mapping import compare_mappings, mapping_entries
 from .core.modes import ModePreset, get_mode, mode_names
 from .core.pipeline import ObfuscationPipeline
 from .core.registry import PluginDescription, default_registry
+from .i18n import LANGUAGES, get_language, set_language, tr, translate_widgets
 
 PASS_ORDER = ("flatten", "rename", "opaque", "strings")
 PASS_LABELS = {
     "flatten": "Control-flow flattening (conservative)",
     "rename": "Identifier renaming",
     "opaque": "Opaque predicates / dead code",
-    "strings": "String encryption (HMAC-SHA256 / XOR)",
+    "strings": "String encryption (chunked, polymorphic)",
 }
 RECENT_LIMIT = 10
 HISTORY_LIMIT = 30
@@ -89,9 +90,13 @@ class ProteusGUI:
         self._active_state: dict[str, Any] | None = None
         self._state_path = Path.home() / ".proteus" / "gui.json"
         self._state = self._load_state()
+        self._ui_language = set_language(str(self._state.get("ui_language", "en")))
+        self._status_key = "Idle"
 
         self._create_variables()
         self._build_ui()
+        translate_widgets(self.root)
+        self.root.title(tr("Proteus — obfuscation pipeline"))
         self._apply_mode(get_mode(self.mode_var.get()))
         self._refresh_profiles()
         self._refresh_recent()
@@ -103,7 +108,7 @@ class ProteusGUI:
                 pass
         self._update_language_info()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._append_log("Ready. Choose an input directory, a language, and a mode.")
+        self._append_log(tr("Ready. Choose an input directory, a language, and a mode."))
 
     # ------------------------------------------------------------------ state
 
@@ -121,6 +126,7 @@ class ProteusGUI:
         self.rename_locals_var = tk.BooleanVar(value=True)
         self.rename_parameters_var = tk.BooleanVar(value=True)
         self.rename_members_var = tk.BooleanVar(value=False)
+        self.rename_classes_var = tk.BooleanVar(value=False)
         self.rename_module_symbols_var = tk.BooleanVar(value=False)
         self.rename_module_variables_var = tk.BooleanVar(value=False)
         self.rename_skip_dynamic_var = tk.BooleanVar(value=True)
@@ -129,6 +135,8 @@ class ProteusGUI:
 
         self.strings_min_length_var = tk.StringVar(value="1")
         self.strings_codec_var = tk.StringVar(value="hmac")
+        self.strings_chunk_size_var = tk.StringVar(value="16")
+        self.strings_variants_var = tk.StringVar(value="3")
         self.opaque_probability_var = tk.StringVar(value="0.25")
         self.flatten_min_statements_var = tk.StringVar(value="3")
 
@@ -138,7 +146,7 @@ class ProteusGUI:
         self.overwrite_var = tk.BooleanVar(value=True)
         self.fail_fast_var = tk.BooleanVar(value=True)
 
-        self.status_var = tk.StringVar(value="Idle")
+        self.status_var = tk.StringVar(value=tr("Idle"))
         self.language_info_var = tk.StringVar()
         self.profile_var = tk.StringVar()
         self.recent_var = tk.StringVar()
@@ -245,6 +253,20 @@ class ProteusGUI:
             header, textvariable=self.status_var, bg=BG, fg=MUTED, font=("Segoe UI", 10)
         )
         self.status_label.pack(side="right", pady=(9, 0))
+        self.ui_language_var = tk.StringVar(
+            value=LANGUAGES.get(get_language(), LANGUAGES["en"])
+        )
+        self.ui_language_combo = ttk.Combobox(
+            header,
+            textvariable=self.ui_language_var,
+            values=list(LANGUAGES.values()),
+            state="readonly",
+            width=10,
+        )
+        self.ui_language_combo.pack(side="right", padx=(0, 14), pady=(5, 0))
+        self.ui_language_combo.bind(
+            "<<ComboboxSelected>>", self._on_ui_language_change
+        )
 
         paned = ttk.Panedwindow(outer, orient="horizontal")
         paned.pack(fill="both", expand=True)
@@ -561,20 +583,25 @@ class ProteusGUI:
             text="Rename parameters (C#)",
             variable=self.rename_parameters_var,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            rename_box,
+            text="Rename classes (Java, closed world)",
+            variable=self.rename_classes_var,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=2)
 
-        ttk.Label(rename_box, text="Preserve names").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Label(rename_box, text="Preserve names").grid(row=7, column=0, sticky="w", pady=4)
         ttk.Entry(rename_box, textvariable=self.rename_preserve_var).grid(
-            row=6, column=1, sticky="ew", padx=(6, 0), pady=4
+            row=7, column=1, sticky="ew", padx=(6, 0), pady=4
         )
         ttk.Label(rename_box, text="Preserve patterns").grid(
-            row=7, column=0, sticky="w", pady=4
+            row=8, column=0, sticky="w", pady=4
         )
         ttk.Entry(rename_box, textvariable=self.rename_patterns_var).grid(
-            row=7, column=1, sticky="ew", padx=(6, 0), pady=4
+            row=8, column=1, sticky="ew", padx=(6, 0), pady=4
         )
         ttk.Label(
             rename_box, text="Comma-separated.  Patterns use shell globs.", foreground="#555555"
-        ).grid(row=8, column=0, columnspan=2, sticky="w")
+        ).grid(row=9, column=0, columnspan=2, sticky="w")
 
         strings_box = ttk.LabelFrame(tab, text="Strings", padding=10)
         strings_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
@@ -591,6 +618,18 @@ class ProteusGUI:
             state="readonly",
             width=10,
         ).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
+        ttk.Label(strings_box, text="Chunk size (bytes, 0 = off)").grid(
+            row=2, column=0, sticky="w", pady=(6, 0)
+        )
+        ttk.Entry(strings_box, textvariable=self.strings_chunk_size_var, width=10).grid(
+            row=2, column=1, sticky="w", padx=(6, 0), pady=(6, 0)
+        )
+        ttk.Label(strings_box, text="Decoder variants").grid(
+            row=3, column=0, sticky="w", pady=(6, 0)
+        )
+        ttk.Entry(strings_box, textvariable=self.strings_variants_var, width=10).grid(
+            row=3, column=1, sticky="w", padx=(6, 0), pady=(6, 0)
+        )
         ttk.Label(
             strings_box,
             text=(
@@ -599,7 +638,17 @@ class ProteusGUI:
             ),
             foreground="#555555",
             wraplength=560,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(
+            strings_box,
+            text=(
+                "Strings are split into encrypted chunks and decoded by one of "
+                "several polymorphic runtime decoders.  Chunking and variants "
+                "raise analysis cost but do not make a local secret unobtainable."
+            ),
+            foreground="#555555",
+            wraplength=560,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         opaque_box = ttk.LabelFrame(tab, text="Opaque predicates", padding=10)
         opaque_box.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -709,6 +758,12 @@ class ProteusGUI:
         ).pack(side="left", padx=(6, 0))
         ttk.Button(
             toolbar,
+            text="Compare with previous build",
+            style="Ghost.TButton",
+            command=self._history_compare,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            toolbar,
             text="Clear history",
             style="Ghost.TButton",
             command=self._history_clear,
@@ -778,18 +833,16 @@ class ProteusGUI:
             status = str(entry.get("status", "ok"))
             if entry.get("dry_run"):
                 tag = "dry"
-                label = "dry run"
+                label = tr("dry run")
             elif status == "failed":
                 tag = "failed"
-                label = "failed"
+                label = tr("failed")
             else:
                 tag = ""
-                label = "ok"
+                label = tr("ok")
             files = entry.get("files")
             files_label = (
-                f"{files} file(s)"
-                if isinstance(files, int)
-                else "-"
+                tr("{files} file(s)", files=files) if isinstance(files, int) else "-"
             )
             tree.insert(
                 "",
@@ -798,7 +851,7 @@ class ProteusGUI:
                 values=(
                     entry.get("time", ""),
                     entry.get("language", ""),
-                    entry.get("mode", "") or "custom",
+                    entry.get("mode", "") or tr("custom"),
                     label,
                     files_label,
                     entry.get("output", ""),
@@ -812,7 +865,7 @@ class ProteusGUI:
         selection = self.history_tree.selection()
         if not selection:
             messagebox.showinfo(
-                "Build history", "Select a build in the history list first."
+                tr("Build history"), tr("Select a build in the history list first.")
             )
             return None
         history = self._state.get("history", [])
@@ -829,18 +882,20 @@ class ProteusGUI:
         state = entry.get("state")
         if not isinstance(state, Mapping):
             messagebox.showinfo(
-                "Build history", "This history entry has no saved settings."
+                tr("Build history"), tr("This history entry has no saved settings.")
             )
             return
         try:
             self._apply_state(state)
         except (KeyError, TypeError, ValueError) as exc:
-            messagebox.showerror("Cannot load build settings", str(exc))
+            messagebox.showerror(tr("Cannot load build settings"), str(exc))
             return
         self._update_language_info()
         self._append_log(
-            "Loaded build settings from "
-            f"{entry.get('time', 'history')}."
+            tr(
+                "Loaded build settings from {time}.",
+                time=entry.get("time", "history"),
+            )
         )
 
     def _history_open_output(self) -> None:
@@ -853,8 +908,11 @@ class ProteusGUI:
         path = Path(raw).expanduser()
         if not path.is_dir():
             messagebox.showinfo(
-                "Output folder",
-                f"The output directory from this build no longer exists:\n{path}",
+                tr("Output folder"),
+                tr(
+                    "The output directory from this build no longer exists:\n{path}",
+                    path=path,
+                ),
             )
             return
         _open_in_file_manager(path)
@@ -866,28 +924,88 @@ class ProteusGUI:
         raw = entry.get("mapping")
         if not isinstance(raw, str) or not raw:
             messagebox.showinfo(
-                "Mapping viewer", "This build did not write a mapping file."
+                tr("Mapping viewer"), tr("This build did not write a mapping file.")
             )
             return
         path = Path(raw).expanduser()
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, Mapping):
-                raise ValueError("the mapping file must contain a JSON object")
+                raise ValueError(tr("the mapping file must contain a JSON object"))
             entries = mapping_entries(payload)
         except FileNotFoundError:
-            messagebox.showinfo("Mapping viewer", f"Mapping file not found:\n{path}")
+            messagebox.showinfo(
+                tr("Mapping viewer"),
+                tr("Mapping file not found:\n{path}", path=path),
+            )
             return
         except (OSError, ValueError, ProteusError) as exc:
-            messagebox.showerror("Cannot read mapping", str(exc))
+            messagebox.showerror(tr("Cannot read mapping"), str(exc))
             return
         _MappingWindow(self.root, path, entries, payload)
+
+    def _history_compare(self) -> None:
+        history = self._state.get("history", [])
+        if not isinstance(history, list):
+            return
+        selection = (
+            self.history_tree.selection() if hasattr(self, "history_tree") else ()
+        )
+        start = 0
+        if selection:
+            try:
+                start = int(selection[0])
+            except (TypeError, ValueError):
+                start = 0
+        after = self._mapping_history_entry(history, start)
+        before = self._mapping_history_entry(history, start + 1)
+        if after is None:
+            messagebox.showinfo(
+                tr("Build history"), tr("This build has no mapping file.")
+            )
+            return
+        if before is None:
+            messagebox.showinfo(
+                tr("Build history"),
+                tr("There is no previous build with a mapping file."),
+            )
+            return
+        after_path = Path(str(after.get("mapping"))).expanduser()
+        before_path = Path(str(before.get("mapping"))).expanduser()
+        try:
+            before_payload = json.loads(before_path.read_text(encoding="utf-8"))
+            after_payload = json.loads(after_path.read_text(encoding="utf-8"))
+            if not isinstance(before_payload, Mapping) or not isinstance(
+                after_payload, Mapping
+            ):
+                raise ValueError(tr("The mapping file must contain a JSON object."))
+            comparison = compare_mappings(before_payload, after_payload)
+        except FileNotFoundError as exc:
+            messagebox.showinfo(tr("Mapping viewer"), str(exc))
+            return
+        except (OSError, ValueError, ProteusError) as exc:
+            messagebox.showerror(tr("Cannot compare mappings"), str(exc))
+            return
+        _MappingCompareWindow(self.root, before_path, after_path, comparison)
+
+    @staticmethod
+    def _mapping_history_entry(
+        history: list[Any], start: int
+    ) -> Mapping[str, Any] | None:
+        for index in range(start, len(history)):
+            entry = history[index]
+            if not isinstance(entry, Mapping):
+                continue
+            mapping = entry.get("mapping")
+            if isinstance(mapping, str) and mapping:
+                return entry
+        return None
 
     def _history_clear(self) -> None:
         if not self._state.get("history"):
             return
         if not messagebox.askyesno(
-            "Build history", "Remove all build history entries?"
+            tr("Build history"), tr("Remove all build history entries?")
         ):
             return
         self._state["history"] = []
@@ -967,7 +1085,7 @@ class ProteusGUI:
         self.preview_text.tag_configure("hunk", foreground="#0550ae")
         self.preview_text.tag_configure("meta", foreground="#57606a")
         self._set_preview_text(
-            "Run a build or a dry run to see generated code and a diff."
+            tr("Run a build or a dry run to see generated code and a diff.")
         )
 
     # --------------------------------------------------------------- state
@@ -979,6 +1097,7 @@ class ProteusGUI:
             "recent": [],
             "history": [],
             "last": None,
+            "ui_language": "en",
         }
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -1015,6 +1134,11 @@ class ProteusGUI:
             "recent": recent[:RECENT_LIMIT],
             "history": history[:HISTORY_LIMIT],
             "last": dict(last) if isinstance(last, Mapping) else None,
+            "ui_language": (
+                str(raw.get("ui_language"))
+                if str(raw.get("ui_language")) in LANGUAGES
+                else "en"
+            ),
         }
 
     def _save_state(self) -> None:
@@ -1043,6 +1167,7 @@ class ProteusGUI:
                 "locals": self.rename_locals_var.get(),
                 "parameters": self.rename_parameters_var.get(),
                 "members": self.rename_members_var.get(),
+                "classes": self.rename_classes_var.get(),
                 "module_symbols": self.rename_module_symbols_var.get(),
                 "module_variables": self.rename_module_variables_var.get(),
                 "skip_dynamic_modules": self.rename_skip_dynamic_var.get(),
@@ -1052,6 +1177,8 @@ class ProteusGUI:
             "strings": {
                 "min_length": self.strings_min_length_var.get(),
                 "codec": self.strings_codec_var.get(),
+                "chunk_size": self.strings_chunk_size_var.get(),
+                "decoder_variants": self.strings_variants_var.get(),
             },
             "opaque": {"probability": self.opaque_probability_var.get()},
             "flatten": {"min_statements": self.flatten_min_statements_var.get()},
@@ -1087,6 +1214,11 @@ class ProteusGUI:
         _set_bool(rename, "locals", self.rename_locals_var)
         _set_bool(rename, "parameters", self.rename_parameters_var)
         _set_bool(rename, "members", self.rename_members_var)
+        classes = rename.get("classes")
+        if isinstance(classes, str):
+            self.rename_classes_var.set(classes in ("package", "all"))
+        else:
+            _set_bool(rename, "classes", self.rename_classes_var)
         _set_bool(rename, "module_symbols", self.rename_module_symbols_var)
         _set_bool(rename, "module_variables", self.rename_module_variables_var)
         _set_bool(rename, "skip_dynamic_modules", self.rename_skip_dynamic_var)
@@ -1101,6 +1233,10 @@ class ProteusGUI:
         codec = strings.get("codec")
         if isinstance(codec, str) and codec in ("hmac", "xor"):
             self.strings_codec_var.set(codec)
+        if "chunk_size" in strings:
+            self.strings_chunk_size_var.set(str(strings["chunk_size"]))
+        if "decoder_variants" in strings:
+            self.strings_variants_var.set(str(strings["decoder_variants"]))
 
         opaque = _table(state, "opaque")
         if "probability" in opaque:
@@ -1119,9 +1255,17 @@ class ProteusGUI:
         _set_bool(state, "fail_fast", self.fail_fast_var)
 
         try:
-            self.mode_help.configure(text=get_mode(self.mode_var.get()).description)
+            preset = get_mode(self.mode_var.get())
         except ProteusError:
             pass
+        else:
+            self.mode_help.configure(
+                text=(
+                    f"{tr(preset.title)} — {tr(preset.description)}\n"
+                    + tr("Risk: {risk}", risk=tr(preset.risk))
+                )
+            )
+        self._refresh_dynamic_labels()
 
     def _refresh_profiles(self) -> None:
         profiles = self._state.get("profiles", {})
@@ -1148,7 +1292,7 @@ class ProteusGUI:
 
     def _save_profile(self) -> None:
         name = simpledialog.askstring(
-            "Save profile", "Profile name:", parent=self.root
+            tr("Save profile"), tr("Profile name:"), parent=self.root
         )
         if not name or not name.strip():
             return
@@ -1161,30 +1305,32 @@ class ProteusGUI:
         self._save_state()
         self.profile_var.set(name)
         self._refresh_profiles()
-        self._append_log(f"Saved profile: {name}")
+        self._append_log(tr("Saved profile: {name}", name=name))
 
     def _apply_profile(self) -> None:
         name = self.profile_var.get()
         profiles = self._state.get("profiles", {})
         state = profiles.get(name) if isinstance(profiles, Mapping) else None
         if not isinstance(state, Mapping):
-            messagebox.showinfo("Profiles", "No profile selected.")
+            messagebox.showinfo(tr("Profiles"), tr("No profile selected."))
             return
         self._apply_state(state)
         self._update_language_info()
-        self._append_log(f"Applied profile: {name}")
+        self._append_log(tr("Applied profile: {name}", name=name))
 
     def _delete_profile(self) -> None:
         name = self.profile_var.get()
         profiles = self._state.get("profiles", {})
         if not isinstance(profiles, dict) or name not in profiles:
             return
-        if not messagebox.askyesno("Delete profile", f"Delete profile {name!r}?"):
+        if not messagebox.askyesno(
+            tr("Delete profile"), tr("Delete profile {name}?", name=name)
+        ):
             return
         del profiles[name]
         self._save_state()
         self._refresh_profiles()
-        self._append_log(f"Deleted profile: {name}")
+        self._append_log(tr("Deleted profile: {name}", name=name))
 
     def _on_close(self) -> None:
         try:
@@ -1192,6 +1338,44 @@ class ProteusGUI:
             self._save_state()
         finally:
             self.root.destroy()
+
+    # --------------------------------------------------------------- language
+
+    def _on_ui_language_change(self, _event: tk.Event[Any] | None = None) -> None:
+        display = self.ui_language_var.get()
+        code = next(
+            (key for key, label in LANGUAGES.items() if label == display), "en"
+        )
+        self._ui_language = set_language(code)
+        self._state["ui_language"] = self._ui_language
+        self._save_state()
+        self.root.title(tr("Proteus — obfuscation pipeline"))
+        translate_widgets(self.root)
+        self._refresh_dynamic_labels()
+        self._refresh_history()
+        if hasattr(self, "preview_combo") and not self._previews:
+            self._set_preview_text(
+                tr("No previews were produced for this build.")
+            )
+
+    def _refresh_dynamic_labels(self) -> None:
+        try:
+            preset = get_mode(self.mode_var.get())
+        except ProteusError:
+            pass
+        else:
+            self.mode_help.configure(
+                text=(
+                    f"{tr(preset.title)} — {tr(preset.description)}\n"
+                    + tr("Risk: {risk}", risk=tr(preset.risk))
+                )
+            )
+        self._update_language_info()
+        self._set_status(self._status_key)
+
+    def _set_status(self, key: str) -> None:
+        self._status_key = key
+        self.status_var.set(tr(key))
 
     # ------------------------------------------------------------- preview
 
@@ -1206,7 +1390,7 @@ class ProteusGUI:
         self.preview_combo.configure(values=names)
         if not names:
             self.preview_var.set("")
-            self._set_preview_text("No previews were produced for this build.")
+            self._set_preview_text(tr("No previews were produced for this build."))
             return
         if self.preview_var.get() not in names:
             self.preview_var.set(names[0])
@@ -1242,7 +1426,9 @@ class ProteusGUI:
         try:
             original = source_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
-            self._set_preview_text(f"Cannot read {source_path}: {exc}")
+            self._set_preview_text(
+            tr("Cannot read {path}: {exc}", path=source_path, exc=exc)
+        )
             return
         name = self.preview_var.get()
         diff = list(
@@ -1279,7 +1465,7 @@ class ProteusGUI:
         text = self.preview_text.get("1.0", "end-1c")
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self._append_log("Copied preview to the clipboard.")
+        self._append_log(tr("Copied preview to the clipboard."))
 
     # ------------------------------------------------------------------ modes
 
@@ -1304,9 +1490,12 @@ class ProteusGUI:
         self.rename_preserve_var.set(", ".join(rename.get("preserve", [])))
         self.rename_patterns_var.set(", ".join(rename.get("preserve_patterns", [])))
 
-        self.strings_min_length_var.set(str(options.get("strings", {}).get("min_length", 1)))
-        self.strings_codec_var.set(
-            str(options.get("strings", {}).get("codec", "hmac"))
+        strings_options = options.get("strings", {})
+        self.strings_min_length_var.set(str(strings_options.get("min_length", 1)))
+        self.strings_codec_var.set(str(strings_options.get("codec", "hmac")))
+        self.strings_chunk_size_var.set(str(strings_options.get("chunk_size", 16)))
+        self.strings_variants_var.set(
+            str(strings_options.get("decoder_variants", 3))
         )
         self.opaque_probability_var.set(
             str(options.get("opaque", {}).get("probability", 0.25))
@@ -1314,24 +1503,40 @@ class ProteusGUI:
         self.flatten_min_statements_var.set(
             str(options.get("flatten", {}).get("min_statements", 3))
         )
-        self.mode_help.configure(text=f"{preset.title} — {preset.description}\nRisk: {preset.risk}")
+        self.mode_help.configure(
+            text=(
+                f"{tr(preset.title)} — {tr(preset.description)}\n"
+                + tr("Risk: {risk}", risk=tr(preset.risk))
+            )
+        )
 
     def _update_language_info(self, _event: tk.Event[Any] | None = None) -> None:
         language = self.language_var.get()
         info = self.descriptions.get(language)
         if info is None:
-            self.language_info_var.set(f"Unknown language {language!r}.")
+            self.language_info_var.set(
+                tr("Unknown language {language}.", language=repr(language))
+            )
             self.language_info_label.configure(foreground="#b00020")
             return
         if not info.supported:
+            reason = tr(info.reason) if info.reason else tr("no backend")
             self.language_info_var.set(
-                f"{info.display_name}: not supported — {info.reason or 'no backend'}"
+                tr(
+                    "{display}: not supported — {reason}",
+                    display=tr(info.display_name),
+                    reason=reason,
+                )
             )
             self.language_info_label.configure(foreground="#b00020")
             return
         self.language_info_var.set(
-            f"{info.display_name} — extensions {', '.join(info.extensions)}; "
-            f"passes: {', '.join(info.capabilities)}"
+            tr(
+                "{display} — extensions {extensions}; passes: {passes}",
+                display=tr(info.display_name),
+                extensions=", ".join(info.extensions),
+                passes=", ".join(info.capabilities),
+            )
         )
         self.language_info_label.configure(foreground="#2e7d32")
 
@@ -1341,25 +1546,25 @@ class ProteusGUI:
         self.seed_var.set(secrets.token_hex(16))
 
     def _browse_input_dir(self) -> None:
-        directory = filedialog.askdirectory(title="Select input directory")
+        directory = filedialog.askdirectory(title=tr("Select input directory"))
         if directory:
             self.input_var.set(directory)
 
     def _browse_input_file(self) -> None:
-        filename = filedialog.askopenfilename(title="Select input file")
+        filename = filedialog.askopenfilename(title=tr("Select input file"))
         if filename:
             self.input_var.set(filename)
 
     def _browse_output(self) -> None:
-        directory = filedialog.askdirectory(title="Select output directory")
+        directory = filedialog.askdirectory(title=tr("Select output directory"))
         if directory:
             self.output_var.set(directory)
 
     def _browse_mapping(self) -> None:
         filename = filedialog.asksaveasfilename(
-            title="Select mapping file",
+            title=tr("Select mapping file"),
             defaultextension=".json",
-            filetypes=[("JSON mapping", "*.json"), ("All files", "*.*")],
+            filetypes=[(tr("JSON mapping"), "*.json"), (tr("All files"), "*.*")],
         )
         if filename:
             self.mapping_var.set(filename)
@@ -1374,47 +1579,51 @@ class ProteusGUI:
         path = self._mapping_source()
         if path is None:
             messagebox.showinfo(
-                "Mapping viewer",
-                "There is no mapping yet. Run a build or choose a mapping file.",
+                tr("Mapping viewer"),
+                tr("There is no mapping yet. Run a build or choose a mapping file."),
             )
             return
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, Mapping):
-                raise ValueError("the mapping file must contain a JSON object")
+                raise ValueError(tr("the mapping file must contain a JSON object"))
             entries = mapping_entries(payload)
         except FileNotFoundError:
             messagebox.showinfo(
-                "Mapping viewer", f"Mapping file not found:\n{path}"
+                tr("Mapping viewer"),
+                tr("Mapping file not found:\n{path}", path=path),
             )
             return
         except (OSError, ValueError, ProteusError) as exc:
-            messagebox.showerror("Cannot read mapping", str(exc))
+            messagebox.showerror(tr("Cannot read mapping"), str(exc))
             return
         _MappingWindow(self.root, path, entries, payload)
 
     def _open_output(self) -> None:
         raw = self.output_var.get().strip()
         if not raw:
-            messagebox.showinfo("Output folder", "Choose an output directory first.")
+            messagebox.showinfo(tr("Output folder"), tr("Choose an output directory first."))
             return
         path = Path(raw).expanduser()
         if not path.is_dir():
             messagebox.showinfo(
-                "Output folder",
-                f"The output directory does not exist yet:\n{path}\n\n"
-                "Run a build to create it.",
+                tr("Output folder"),
+                tr(
+                    "The output directory does not exist yet:\n{path}\n\n"
+                    "Run a build to create it.",
+                    path=path,
+                ),
             )
             return
         try:
             _open_in_file_manager(path)
         except OSError as exc:
-            messagebox.showerror("Cannot open folder", str(exc))
+            messagebox.showerror(tr("Cannot open folder"), str(exc))
 
     def _load_config(self) -> None:
         filename = filedialog.askopenfilename(
-            title="Open Proteus config",
-            filetypes=[("TOML config", "*.toml"), ("All files", "*.*")],
+            title=tr("Open Proteus config"),
+            filetypes=[(tr("TOML config"), "*.toml"), (tr("All files"), "*.*")],
         )
         if not filename:
             return
@@ -1424,11 +1633,13 @@ class ProteusGUI:
         try:
             config = Config.load(path)
         except (ProteusError, OSError) as exc:
-            messagebox.showerror("Cannot load config", str(exc))
+            messagebox.showerror(tr("Cannot load config"), str(exc))
             return
         self._config_to_form(config)
         self._remember_config(str(config.config_path or path))
-        self._append_log(f"Loaded config: {config.config_path or path}")
+        self._append_log(
+            tr("Loaded config: {path}", path=config.config_path or path)
+        )
 
     def _open_recent_config(self, _event: tk.Event[Any] | None = None) -> None:
         path = self.recent_var.get().strip()
@@ -1449,6 +1660,23 @@ class ProteusGUI:
 
         rename = _table(config.plugin_options, "rename")
         self.rename_locals_var.set(bool(rename.get("locals", True)))
+        parameters = rename.get("parameters", True)
+        if isinstance(parameters, str):
+            self.rename_parameters_var.set(parameters.strip().lower() == "true")
+        else:
+            self.rename_parameters_var.set(bool(parameters))
+        members = rename.get("members", False)
+        if isinstance(members, str):
+            self.rename_members_var.set(
+                members.strip().lower() not in ("", "none", "false")
+            )
+        else:
+            self.rename_members_var.set(bool(members))
+        classes = rename.get("classes", "none")
+        if isinstance(classes, str):
+            self.rename_classes_var.set(classes.strip().lower() in ("package", "all"))
+        else:
+            self.rename_classes_var.set(bool(classes))
         self.rename_module_symbols_var.set(bool(rename.get("module_symbols", False)))
         self.rename_module_variables_var.set(bool(rename.get("module_variables", False)))
         self.rename_skip_dynamic_var.set(bool(rename.get("skip_dynamic_modules", True)))
@@ -1459,6 +1687,8 @@ class ProteusGUI:
         self.strings_min_length_var.set(str(strings.get("min_length", 1)))
         codec = strings.get("codec", "hmac")
         self.strings_codec_var.set(codec if codec in ("hmac", "xor") else "hmac")
+        self.strings_chunk_size_var.set(str(strings.get("chunk_size", 16)))
+        self.strings_variants_var.set(str(strings.get("decoder_variants", 3)))
 
         opaque = _table(config.plugin_options, "opaque")
         self.opaque_probability_var.set(str(opaque.get("probability", 0.25)))
@@ -1473,33 +1703,30 @@ class ProteusGUI:
         self.fail_fast_var.set(config.fail_fast)
 
         self._update_language_info()
-        try:
-            self.mode_help.configure(
-                text=f"{get_mode(self.mode_var.get()).description}"
-            )
-        except ProteusError:
-            pass
+        self._refresh_dynamic_labels()
 
     def _form_to_config(self) -> Config:
         input_raw = self.input_var.get().strip()
         output_raw = self.output_var.get().strip()
         if not input_raw:
-            raise ConfigError("choose an input file or directory")
+            raise ConfigError(tr("choose an input file or directory"))
         if not output_raw:
-            raise ConfigError("choose an output directory")
+            raise ConfigError(tr("choose an output directory"))
 
         input_path = Path(input_raw).expanduser().resolve()
         output_path = Path(output_raw).expanduser().resolve()
         if not input_path.exists():
-            raise ConfigError(f"input path does not exist: {input_path}")
+            raise ConfigError(
+                tr("input path does not exist: {path}", path=input_path)
+            )
 
         language = self.language_var.get().strip()
         if not language:
-            raise ConfigError("choose a language")
+            raise ConfigError(tr("choose a language"))
 
         passes = tuple(name for name in PASS_ORDER if self.pass_vars[name].get())
         if not passes:
-            raise ConfigError("select at least one pass")
+            raise ConfigError(tr("select at least one pass"))
         description = self.descriptions.get(language)
         if description is not None:
             passes = tuple(
@@ -1507,9 +1734,11 @@ class ProteusGUI:
             )
             if not passes:
                 raise ConfigError(
-                    f"{language} supports only: "
-                    + ", ".join(sorted(description.capabilities))
-                    + "; adjust the pass selection"
+                    tr(
+                        "{language} supports only: {passes}; adjust the pass selection",
+                        language=language,
+                        passes=", ".join(sorted(description.capabilities)),
+                    )
                 )
 
         mapping_raw = self.mapping_var.get().strip()
@@ -1536,6 +1765,17 @@ class ProteusGUI:
                     minimum=0,
                 ),
                 "codec": self.strings_codec_var.get(),
+                "chunk_size": _int_value(
+                    self.strings_chunk_size_var.get(),
+                    "strings.chunk_size",
+                    minimum=0,
+                ),
+                "decoder_variants": _int_value(
+                    self.strings_variants_var.get(),
+                    "strings.decoder_variants",
+                    minimum=1,
+                    maximum=8,
+                ),
             },
             "opaque": {
                 "probability": _float_value(
@@ -1564,6 +1804,9 @@ class ProteusGUI:
                         "private" if self.rename_members_var.get() else "none"
                     ),
                     "locals": self.rename_locals_var.get(),
+                    "classes": (
+                        "package" if self.rename_classes_var.get() else "none"
+                    ),
                     "preserve": preserve,
                 }
             }
@@ -1582,7 +1825,11 @@ class ProteusGUI:
                     "preserve": preserve,
                     "preserve_patterns": preserve_patterns,
                 },
-                "strings": {"min_length": strings_min_length},
+                "strings": {
+                    "min_length": strings_min_length,
+                    "chunk_size": python_options["strings"]["chunk_size"],
+                    "decoder_variants": python_options["strings"]["decoder_variants"],
+                },
                 "opaque": {"probability": opaque_probability},
                 "flatten": {"min_statements": flatten_min},
             }
@@ -1617,26 +1864,26 @@ class ProteusGUI:
         try:
             config = self._form_to_config()
         except (ProteusError, OSError) as exc:
-            messagebox.showerror("Invalid configuration", str(exc))
+            messagebox.showerror(tr("Invalid configuration"), str(exc))
             return
 
         path = self.config_var.get().strip()
         if not path:
             path = filedialog.asksaveasfilename(
-                title="Save Proteus config",
+                title=tr("Save Proteus config"),
                 defaultextension=".toml",
-                filetypes=[("TOML config", "*.toml"), ("All files", "*.*")],
+                filetypes=[(tr("TOML config"), "*.toml"), (tr("All files"), "*.*")],
             )
             if not path:
                 return
         try:
             target = config.save(path)
         except (ProteusError, OSError) as exc:
-            messagebox.showerror("Cannot save config", str(exc))
+            messagebox.showerror(tr("Cannot save config"), str(exc))
             return
         self.config_var.set(str(target))
         self._remember_config(str(target))
-        self._append_log(f"Saved config: {target}")
+        self._append_log(tr("Saved config: {path}", path=target))
 
     # ----------------------------------------------------------------- builds
 
@@ -1652,7 +1899,7 @@ class ProteusGUI:
         try:
             config = self._form_to_config()
         except (ProteusError, OSError) as exc:
-            messagebox.showerror("Invalid configuration", str(exc))
+            messagebox.showerror(tr("Invalid configuration"), str(exc))
             return
         if dry_run:
             config = config.with_overrides(dry_run=True)
@@ -1662,12 +1909,18 @@ class ProteusGUI:
         self._active_state = self._form_state()
         self._running = True
         self._set_running(True)
-        self.status_var.set("Running dry run..." if dry_run else "Running build...")
+        self._set_status("Running dry run..." if dry_run else "Running build...")
         self.status_label.configure(foreground="#7a4b00")
         self._append_log("=" * 72)
         self._append_log(
-            f"{'Dry run' if dry_run else 'Build'}: {config.language} | "
-            f"mode={config.mode or 'custom'} | passes={', '.join(config.passes)}"
+            tr(
+                "Dry run: {language} | mode={mode} | passes={passes}"
+                if dry_run
+                else "Build: {language} | mode={mode} | passes={passes}",
+                language=config.language,
+                mode=config.mode or tr("custom"),
+                passes=", ".join(config.passes),
+            )
         )
 
         sink: queue.Queue[tuple[Any, ...]] = queue.Queue()
@@ -1722,46 +1975,66 @@ class ProteusGUI:
                 self.mapping_var.set(str(result.mapping_path))
 
         if result.errors:
-            self.status_var.set("Finished with errors")
+            self._set_status("Finished with errors")
             self.status_label.configure(foreground="#b00020")
             self._append_log(
-                f"Finished with {len(result.errors)} file error(s).", level=logging.ERROR
+                tr(
+                    "Finished with {count} file error(s).",
+                    count=len(result.errors),
+                ),
+                level=logging.ERROR,
             )
             for path, message in result.errors:
                 self._append_log(f"  {path}: {message}", level=logging.ERROR)
             messagebox.showwarning(
-                "Build finished with errors",
-                f"{len(result.errors)} file(s) failed. See the log for details.",
+                tr("Build finished with errors"),
+                tr(
+                    "{count} file(s) failed. See the log for details.",
+                    count=len(result.errors),
+                ),
             )
             return
 
-        self.status_var.set("Dry run complete" if result.dry_run else "Build complete")
+        self._set_status("Dry run complete" if result.dry_run else "Build complete")
         self.status_label.configure(foreground="#2e7d32")
         self._append_log(
-            f"Done: {len(result.files)} file(s); seed {result.seed}.",
+            tr(
+                "Done: {count} file(s); seed {seed}.",
+                count=len(result.files),
+                seed=result.seed,
+            ),
             level=logging.INFO,
         )
         if result.dry_run:
-            self._append_log("Dry run: no files were written.")
+            self._append_log(tr("Dry run: no files were written."))
         else:
             self._append_log(
-                f"Output: {config.output if config else '<unknown>'}; "
-                f"mapping: {result.mapping_path or '<in-memory>'}."
+                tr(
+                    "Output: {output}; mapping: {mapping}.",
+                    output=config.output if config else "<unknown>",
+                    mapping=result.mapping_path or "<in-memory>",
+                )
             )
         messagebox.showinfo(
             "Proteus",
-            f"{'Dry run' if result.dry_run else 'Build'} complete: "
-            f"{len(result.files)} file(s).",
+            tr(
+                "Dry run complete: {count} file(s)."
+                if result.dry_run
+                else "Build complete: {count} file(s).",
+                count=len(result.files),
+            ),
         )
 
     def _handle_error(self, details: str, message: str) -> None:
         self._running = False
         self._set_running(False)
         self._record_history(None, self._active_config, "failed")
-        self.status_var.set("Build failed")
+        self._set_status("Build failed")
         self.status_label.configure(foreground="#b00020")
         self._append_log(details.rstrip(), level=logging.ERROR)
-        messagebox.showerror("Build failed", message or "See the log for details.")
+        messagebox.showerror(
+            tr("Build failed"), message or tr("See the log for details.")
+        )
 
     def _set_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
@@ -1776,13 +2049,15 @@ class ProteusGUI:
     def _show_plugins(self) -> None:
         lines = []
         for item in sorted(self.descriptions.values(), key=lambda entry: entry.language):
-            status = "ready" if item.supported else "not supported"
-            lines.append(f"{item.language}: {item.display_name} [{status}]")
-            lines.append(f"  extensions: {', '.join(item.extensions)}")
-            lines.append(f"  passes: {', '.join(item.capabilities) or '-'}")
+            status = tr("ready") if item.supported else tr("not supported")
+            lines.append(f"{item.language}: {tr(item.display_name)} [{status}]")
+            lines.append(f"  {tr('extensions')}: {', '.join(item.extensions)}")
+            lines.append(
+                f"  {tr('passes')}: {', '.join(item.capabilities) or '-'}"
+            )
             if item.reason:
-                lines.append(f"  reason: {item.reason}")
-        messagebox.showinfo("Language plugins", "\n".join(lines))
+                lines.append(f"  {tr('reason')}: {tr(item.reason)}")
+        messagebox.showinfo(tr("Language plugins"), "\n".join(lines))
 
     # --------------------------------------------------------------------- log
 
@@ -1837,7 +2112,7 @@ class _MappingWindow:
         self._filter = tk.StringVar()
 
         self.window = tk.Toplevel(parent)
-        self.window.title(f"Mapping — {path.name}")
+        self.window.title(tr("Mapping — {name}", name=path.name))
         self.window.geometry("980x600")
         self.window.minsize(640, 400)
         self.window.configure(background=BG)
@@ -1909,6 +2184,7 @@ class _MappingWindow:
         ).pack(side="right", padx=(0, 6))
 
         self._populate()
+        translate_widgets(self.window)
 
     # ------------------------------------------------------------------ rows
 
@@ -1923,9 +2199,13 @@ class _MappingWindow:
         for row in rows:
             self._tree.insert("", "end", values=row)
         self._count.set(
-            f"{len(rows)} of {len(self._entries)} identifier(s)"
+            tr(
+                "{rows} of {total} identifier(s)",
+                rows=len(rows),
+                total=len(self._entries),
+            )
             if needle
-            else f"{len(self._entries)} identifier(s)"
+            else tr("{total} identifier(s)", total=len(self._entries))
         )
 
     def _copy_selection(self) -> str:
@@ -1943,8 +2223,8 @@ class _MappingWindow:
     def _compare(self) -> None:
         filename = filedialog.askopenfilename(
             parent=self.window,
-            title="Compare with another mapping",
-            filetypes=[("JSON mapping", "*.json"), ("All files", "*.*")],
+            title=tr("Compare with another mapping"),
+            filetypes=[(tr("JSON mapping"), "*.json"), (tr("All files"), "*.*")],
         )
         if not filename:
             return
@@ -1953,13 +2233,13 @@ class _MappingWindow:
             payload = json.loads(other.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             messagebox.showerror(
-                "Cannot read mapping", str(exc), parent=self.window
+                tr("Cannot read mapping"), str(exc), parent=self.window
             )
             return
         if not isinstance(payload, Mapping):
             messagebox.showerror(
-                "Cannot read mapping",
-                "The mapping file must contain a JSON object.",
+                tr("Cannot read mapping"),
+                tr("The mapping file must contain a JSON object."),
                 parent=self.window,
             )
             return
@@ -1967,7 +2247,7 @@ class _MappingWindow:
             comparison = compare_mappings(self._payload, payload)
         except ProteusError as exc:
             messagebox.showerror(
-                "Cannot compare mappings", str(exc), parent=self.window
+                tr("Cannot compare mappings"), str(exc), parent=self.window
             )
             return
         _MappingCompareWindow(self.window, self._path, other, comparison)
@@ -1977,10 +2257,10 @@ class _MappingWindow:
     def _export_json(self) -> None:
         filename = filedialog.asksaveasfilename(
             parent=self.window,
-            title="Export mapping as JSON",
+            title=tr("Export mapping as JSON"),
             defaultextension=".json",
             initialfile=f"{self._path.stem}.entries.json",
-            filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+            filetypes=[(tr("JSON"), "*.json"), (tr("All files"), "*.*")],
         )
         if not filename:
             return
@@ -2003,20 +2283,27 @@ class _MappingWindow:
                 encoding="utf-8",
             )
         except OSError as exc:
-            messagebox.showerror("Cannot export mapping", str(exc), parent=self.window)
+            messagebox.showerror(
+                tr("Cannot export mapping"), str(exc), parent=self.window
+            )
             return
         messagebox.showinfo(
-            "Mapping exported", f"Saved {len(self._entries)} entries to\n{filename}",
+            tr("Mapping exported"),
+            tr(
+                "Saved {count} entries to\n{path}",
+                count=len(self._entries),
+                path=filename,
+            ),
             parent=self.window,
         )
 
     def _export_csv(self) -> None:
         filename = filedialog.asksaveasfilename(
             parent=self.window,
-            title="Export mapping as CSV",
+            title=tr("Export mapping as CSV"),
             defaultextension=".csv",
             initialfile=f"{self._path.stem}.entries.csv",
-            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+            filetypes=[(tr("CSV"), "*.csv"), (tr("All files"), "*.*")],
         )
         if not filename:
             return
@@ -2027,10 +2314,17 @@ class _MappingWindow:
                 writer.writerow(["language", "namespace", "kind", "original", "generated"])
                 writer.writerows(self._entries)
         except OSError as exc:
-            messagebox.showerror("Cannot export mapping", str(exc), parent=self.window)
+            messagebox.showerror(
+                tr("Cannot export mapping"), str(exc), parent=self.window
+            )
             return
         messagebox.showinfo(
-            "Mapping exported", f"Saved {len(self._entries)} entries to\n{filename}",
+            tr("Mapping exported"),
+            tr(
+                "Saved {count} entries to\n{path}",
+                count=len(self._entries),
+                path=filename,
+            ),
             parent=self.window,
         )
 
@@ -2073,7 +2367,7 @@ class _MappingCompareWindow:
         self._show_only_changes = tk.BooleanVar(value=True)
 
         self.window = tk.Toplevel(parent)
-        self.window.title("Mapping comparison")
+        self.window.title(tr("Mapping comparison"))
         self.window.geometry("1180x640")
         self.window.minsize(760, 420)
         self.window.configure(background=BG)
@@ -2098,14 +2392,17 @@ class _MappingCompareWindow:
         counts = comparison.counts()
         hints = []
         if comparison.before_seed != comparison.after_seed:
-            hints.append("seeds differ")
+            hints.append(tr("seeds differ"))
+        summary = tr(
+            "{added} added · {removed} removed · {changed} changed · {same} unchanged",
+            added=counts["added"],
+            removed=counts["removed"],
+            changed=counts["changed"],
+            same=counts["same"],
+        )
         tk.Label(
             self.window,
-            text=(
-                f"{counts['added']} added · {counts['removed']} removed · "
-                f"{counts['changed']} changed · {counts['same']} unchanged"
-                + (f"  ({', '.join(hints)})" if hints else "")
-            ),
+            text=summary + (f"  ({', '.join(hints)})" if hints else ""),
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 9),
@@ -2159,6 +2456,7 @@ class _MappingCompareWindow:
         ).pack(side="right")
 
         self._populate()
+        translate_widgets(self.window)
 
     def _populate(self) -> None:
         needle = self._filter.get().strip().lower()
@@ -2187,7 +2485,7 @@ class _MappingCompareWindow:
                 "",
                 "end",
                 values=(
-                    change.status,
+                    tr(change.status),
                     change.language,
                     change.kind,
                     change.namespace,
@@ -2198,18 +2496,22 @@ class _MappingCompareWindow:
                 tags=(change.status,) if change.status != "same" else (),
             )
         self._count.set(
-            f"{len(rows)} of {len(self._changes)} identifier(s)"
+            tr(
+                "{rows} of {total} identifier(s)",
+                rows=len(rows),
+                total=len(self._changes),
+            )
             if len(rows) != len(self._changes)
-            else f"{len(self._changes)} identifier(s)"
+            else tr("{total} identifier(s)", total=len(self._changes))
         )
 
     def _export_csv(self) -> None:
         filename = filedialog.asksaveasfilename(
             parent=self.window,
-            title="Export comparison as CSV",
+            title=tr("Export comparison as CSV"),
             defaultextension=".csv",
             initialfile=f"{self._before_path.stem}.vs.{self._after_path.stem}.csv",
-            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+            filetypes=[(tr("CSV"), "*.csv"), (tr("All files"), "*.*")],
         )
         if not filename:
             return
@@ -2241,12 +2543,16 @@ class _MappingCompareWindow:
                     )
         except OSError as exc:
             messagebox.showerror(
-                "Cannot export comparison", str(exc), parent=self.window
+                tr("Cannot export comparison"), str(exc), parent=self.window
             )
             return
         messagebox.showinfo(
-            "Comparison exported",
-            f"Saved {len(self._changes)} entries to\n{filename}",
+            tr("Comparison exported"),
+            tr(
+                "Saved {count} entries to\n{path}",
+                count=len(self._changes),
+                path=filename,
+            ),
             parent=self.window,
         )
 
@@ -2286,13 +2592,26 @@ def _set_bool(
         variable.set(value)
 
 
-def _int_value(raw: str, label: str, *, minimum: int) -> int:
+def _int_value(
+    raw: str, label: str, *, minimum: int, maximum: int | None = None
+) -> int:
     try:
         value = int(raw.strip())
     except ValueError as exc:
-        raise ConfigError(f"{label} must be an integer") from exc
-    if value < minimum:
-        raise ConfigError(f"{label} must be >= {minimum}")
+        raise ConfigError(tr("{label} must be an integer", label=label)) from exc
+    if value < minimum or (maximum is not None and value > maximum):
+        if maximum is None:
+            raise ConfigError(
+                tr("{label} must be >= {minimum}", label=label, minimum=minimum)
+            )
+        raise ConfigError(
+            tr(
+                "{label} must be between {minimum} and {maximum}",
+                label=label,
+                minimum=minimum,
+                maximum=maximum,
+            )
+        )
     return value
 
 
@@ -2302,11 +2621,20 @@ def _float_value(
     try:
         value = float(raw.strip())
     except ValueError as exc:
-        raise ConfigError(f"{label} must be a number") from exc
+        raise ConfigError(tr("{label} must be a number", label=label)) from exc
     if value < minimum or (maximum is not None and value > maximum):
         if maximum is None:
-            raise ConfigError(f"{label} must be >= {minimum}")
-        raise ConfigError(f"{label} must be between {minimum} and {maximum}")
+            raise ConfigError(
+                tr("{label} must be >= {minimum}", label=label, minimum=minimum)
+            )
+        raise ConfigError(
+            tr(
+                "{label} must be between {minimum} and {maximum}",
+                label=label,
+                minimum=minimum,
+                maximum=maximum,
+            )
+        )
     return value
 
 

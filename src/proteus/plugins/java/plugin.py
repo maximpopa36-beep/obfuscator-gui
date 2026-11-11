@@ -25,12 +25,13 @@ from .classfile import (
     ClassPlan,
     JarEntry,
     plan_class,
+    plan_class_names,
     read_jar,
     write_jar,
 )
 
 _ALLOWED_OPTIONS = {"rename"}
-_ALLOWED_RENAME_OPTIONS = {"members", "locals", "preserve"}
+_ALLOWED_RENAME_OPTIONS = {"members", "locals", "preserve", "classes"}
 _DEFAULT_PRESERVE = ("main",)
 
 
@@ -40,6 +41,7 @@ class _ClassUnit:
     class_file: ClassFile
     preview: str = ""
     renamed: int = 0
+    original_name: str = ""
 
 
 @dataclass(slots=True)
@@ -79,6 +81,12 @@ class JavaObfuscator(Obfuscator):
             )
         self._members = members
         self._locals = bool(rename.get("locals", False))
+        classes = str(rename.get("classes", "none")).strip().lower()
+        if classes not in ("none", "package", "all"):
+            raise ConfigError(
+                "[java.rename].classes must be 'none', 'package', or 'all'"
+            )
+        self._classes = classes
         preserve = rename.get("preserve", _DEFAULT_PRESERVE)
         if isinstance(preserve, str):
             preserve = [preserve]
@@ -89,18 +97,33 @@ class JavaObfuscator(Obfuscator):
         self._preserve = tuple(preserve)
 
         self._plans: dict[str, ClassPlan] = {}
+        self._class_renames: dict[str, str] = {}
         self._cache: dict[str, _ClassUnit | _JarUnit] = {}
 
     # ---------------------------------------------------------------- pipeline
 
     def prepare(self, units: tuple[SourceUnit, ...], ctx: TransformContext) -> None:
         self._plans.clear()
+        self._class_renames.clear()
         self._cache.clear()
         for unit in units:
             parsed = self._parse_unit(unit)
             self._cache[unit.relative_path] = parsed
-            class_files = self._class_files(parsed)
-            for class_file in class_files:
+        if self._classes != "none":
+            class_files = tuple(
+                class_file
+                for parsed in self._cache.values()
+                for class_file in self._class_files(parsed)
+            )
+            self._class_renames = plan_class_names(
+                class_files,
+                mapping=ctx.mapping,
+                language=self.language,
+                preserve=self._preserve,
+                mode=self._classes,
+            )
+        for parsed in self._cache.values():
+            for class_file in self._class_files(parsed):
                 if self._members == "none":
                     continue
                 plan = plan_class(
@@ -136,8 +159,13 @@ class JavaObfuscator(Obfuscator):
         if isinstance(tree, _JarUnit):
             for entry in tree.entries:
                 if entry.class_file is not None:
+                    original_name = entry.class_file.name
                     tree.renamed += self._apply(entry.class_file, ctx.mapping)
+                    new_name = self._class_renames.get(original_name)
+                    if new_name is not None:
+                        entry.info.filename = new_name + ".class"
         else:
+            tree.original_name = tree.class_file.name
             tree.renamed = self._apply(tree.class_file, ctx.mapping)
         if isinstance(tree, _JarUnit):
             classes = sum(1 for entry in tree.entries if entry.class_file is not None)
@@ -156,9 +184,21 @@ class JavaObfuscator(Obfuscator):
     ) -> EmittedUnit:
         if isinstance(tree, _JarUnit):
             data = write_jar(tree.entries)
+            relative_path = None
         else:
             data = tree.class_file.to_bytes()
-        return EmittedUnit(data=data, preview=tree.preview, encoding="binary")
+            relative_path = None
+            new_name = self._class_renames.get(
+                tree.original_name or tree.class_file.name
+            )
+            if new_name is not None:
+                relative_path = new_name + ".class"
+        return EmittedUnit(
+            data=data,
+            preview=tree.preview,
+            encoding="binary",
+            relative_path=relative_path,
+        )
 
     def validate(
         self, emitted: EmittedUnit, unit: SourceUnit, ctx: TransformContext
@@ -200,7 +240,8 @@ class JavaObfuscator(Obfuscator):
         return (tree.class_file,)
 
     def _apply(self, class_file: ClassFile, mapping) -> int:
-        plan = self._plans.get(class_file.name, ClassPlan())
+        original_name = class_file.name
+        plan = self._plans.get(original_name, ClassPlan())
         renamed = 0
         if self._locals:
             reserved = class_file.member_names()
@@ -213,4 +254,8 @@ class JavaObfuscator(Obfuscator):
         renamed += class_file.rename_declarations(plan)
         renamed += class_file.rename_references(self._plans)
         renamed += class_file.rename_enclosing_method(self._plans)
+        if self._class_renames:
+            renamed += class_file.rename_class_names(self._class_renames)
+            renamed += class_file.rewrite_descriptors(self._class_renames)
+            renamed += class_file.rewrite_inner_class_names(self._class_renames)
         return renamed

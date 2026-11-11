@@ -186,6 +186,63 @@ class CSharpPluginTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             CSharpObfuscator({"rename": {"locals": "sometimes"}})
 
+    def test_renames_a_compiled_assembly_and_keeps_behaviour(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, sources = self._workspace(root)
+            expected = _build_and_run(project).strip()
+
+            build_dir = project / "bin" / "Release" / "net8.0"
+            assembly = build_dir / "Sample.dll"
+            runtimeconfig = build_dir / "Sample.runtimeconfig.json"
+            self.assertTrue(assembly.is_file(), build_dir)
+            self.assertTrue(runtimeconfig.is_file(), build_dir)
+
+            shutil.copy2(runtimeconfig, sources / runtimeconfig.name)
+            shutil.copy2(assembly, sources / assembly.name)
+            original_output = _run_assembly(sources / assembly.name)
+            self.assertEqual(original_output.strip(), expected)
+
+            result = ObfuscationPipeline(
+                self._config(
+                    root,
+                    sources,
+                    plugin_options={"rename": {"members": True}},
+                    validation=ValidationConfig(compile=False),
+                )
+            ).run()
+            self.assertEqual(result.errors, ())
+
+            output_dir = root / "out"
+            generated = output_dir / assembly.name
+            self.assertTrue(generated.is_file(), output_dir)
+            shutil.copy2(runtimeconfig, output_dir / runtimeconfig.name)
+            self.assertEqual(_run_assembly(generated).strip(), expected)
+
+            raw = generated.read_bytes()
+            self.assertNotIn(b"Accumulate", raw)
+            self.assertNotIn(b"operations", raw)
+
+            mapping = json.loads((root / "mapping.json").read_text(encoding="utf-8"))
+            names = mapping["names"]
+            self.assertTrue(any("\x1fmethod\x1fAccumulate" in key for key in names), names)
+            self.assertTrue(any("\x1ffield\x1foperations" in key for key in names), names)
+
+
+def _run_assembly(dll: Path) -> str:
+    assert DOTNET is not None
+    completed = subprocess.run(
+        [DOTNET, str(dll)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        cwd=dll.parent,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(completed.stdout + completed.stderr)
+    return completed.stdout
+
 
 if __name__ == "__main__":
     unittest.main()

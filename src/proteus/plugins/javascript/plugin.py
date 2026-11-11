@@ -35,6 +35,7 @@ from ...core.types import EmittedUnit, SourceUnit
 from ..base import Obfuscator
 
 _TOP_LEVEL = {"rename", "strings", "opaque", "flatten"}
+_STRING_KEYS = {"min_length", "chunk_size", "decoder_variants"}
 _BRIDGE_TIMEOUT = 180.0
 _STDERR_LIMIT = 40
 
@@ -265,6 +266,37 @@ class JavaScriptObfuscator(Obfuscator):
             raise ConfigError(
                 "[javascript] unknown option table(s): " + ", ".join(sorted(unknown))
             )
+        strings = self.options.get("strings", {})
+        if not isinstance(strings, Mapping):
+            raise ConfigError("[javascript.strings] must be a table")
+        unknown = set(strings) - _STRING_KEYS
+        if unknown:
+            raise ConfigError(
+                "[javascript.strings] unknown key(s): "
+                + ", ".join(sorted(unknown))
+            )
+        for key, minimum, maximum in (
+            ("min_length", 0, None),
+            ("chunk_size", 0, None),
+            ("decoder_variants", 1, 8),
+        ):
+            if key not in strings:
+                continue
+            value = strings[key]
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < minimum
+                or (maximum is not None and value > maximum)
+            ):
+                bound = (
+                    f"between {minimum} and {maximum}"
+                    if maximum is not None
+                    else f">= {minimum}"
+                )
+                raise ConfigError(
+                    f"[javascript.strings].{key} must be an integer {bound}"
+                )
         self._bridge_process: _BridgeProcess | None = None
 
     def check_supported(self) -> None:

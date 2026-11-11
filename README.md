@@ -30,7 +30,7 @@ proteus/
 │   ├── obfuscate.js                # JSON bridge + long-lived --server mode
 │   ├── package.json
 │   ├── package-lock.json
-│   └── csharp/                     # Roslyn source renamer (built with the SDK)
+│   └── csharp/                     # Roslyn source + Mono.Cecil assembly renamer
 ├── packaging/
 │   ├── build.py                    # cross-platform release driver
 │   ├── gui_entry.py                # PyInstaller entry point
@@ -290,7 +290,8 @@ proteus obfuscate -c configs/python.toml --mode safe
 the config.  In a TOML file, `[project].mode` only supplies defaults: explicit
 `passes`, `[python.rename]`, `[python.strings]`, and so on win.  The mode name is
 written to the build summary but does not alter determinism; the seed and mapping
-still control every decision.
+still control every decision.  String presets also set `chunk_size` /
+`decoder_variants` as described in section 4.2.
 
 ### 3.4 Desktop GUI
 
@@ -300,10 +301,13 @@ proteus gui
 proteus-gui
 ```
 
-The window is split into a compact left sidebar and a right workspace.  The
-sidebar holds the settings you change on every build: input, output, language,
-mode, seed, mapping path, and the **Run build** / **Dry run** actions.  The
-workspace has four tabs:
+The window is split into a compact left sidebar and a right workspace.  A
+language selector in the top-right corner switches the interface between
+English and Russian; the choice is applied to static widgets in place, dynamic
+messages and dialogs, and is persisted as `ui_language` in the GUI state file.
+The sidebar holds the settings you change on every build: input, output,
+language, mode, seed, mapping path, and the **Run build** / **Dry run** actions.
+The workspace has four tabs:
 
 * **Preview** — generated source with a unified diff against the original;
 * **Log** — build messages, warnings, and per-file errors;
@@ -321,7 +325,8 @@ CSV.  The mapping is a build secret: exports are for debugging and audits, not
 for shipping.
 
 The **History** tab can restore the exact form state of a past build, open its
-output directory, and open its mapping (including the comparison view).  History
+output directory, open its mapping (including the comparison view), and compare
+the selected build with the previous build that saved a mapping.  History
 entries contain settings and paths only — never generated code — and are capped
 at 30 entries.  Use **Clear history** to remove them.
 
@@ -347,7 +352,10 @@ python packaging/build.py --only cli --skip-tests --no-node
 
 `packaging/build.py` builds `bridge/csharp/bin` when the .NET SDK and its Roslyn
 assemblies are present, then runs `packaging/bundle_node.py`, the test suite, and
-PyInstaller.  The result is `dist/Proteus` and `dist/ProteusCLI` (`.exe` on
+PyInstaller.  The C# project restores `Mono.Cecil` from NuGet, so the first build
+needs network access (or a populated NuGet cache); the resulting `Mono.Cecil.dll`
+is copied next to the tool and bundled with the executables.  The result is
+`dist/Proteus` and `dist/ProteusCLI` (`.exe` on
 Windows).  The specs copy the whole `bridge/` directory (including
 `node_modules`) into the one-file archive and add hidden imports for every
 built-in plugin, because the registry loads plugins dynamically with
@@ -409,36 +417,58 @@ it.  Exported names in `__all__` are never renamed.
 
 ### 4.2 String-constant encryption
 
-Payload strings become calls to a generated per-module decoder.  The default
-`hmac` codec is an HMAC-SHA256 counter-mode stream:
+Payload strings become calls to generated per-module decoders.  The default
+`hmac` codec is an HMAC-SHA256 counter-mode stream, and every literal is split
+into random chunks of at most `chunk_size` UTF-8 bytes (0 keeps one payload):
 
 ```python
 _string_key = bytes.fromhex("...")
 
 def _0x...(_s, _n):
-    _d = __import__("base64").b64decode(_s)
-    _n = bytes.fromhex(_n)
     _o = bytearray()
-    for _i in range(0, len(_d), 32):
-        _o.extend(
-            _a ^ _b
-            for _a, _b in zip(
-                _d[_i : _i + 32],
-                __import__("hmac").new(
-                    _string_key,
-                    _n + (_i // 32).to_bytes(4, "big"),
-                    __import__("hashlib").sha256,
-                ).digest(),
+    for _p in range(len(_s)):
+        _d = __import__("base64").b64decode(_s[_p])
+        _nonce = bytes.fromhex(_n[_p])
+        for _i in range(0, len(_d), 32):
+            _o.extend(
+                _a ^ _b
+                for _a, _b in zip(
+                    _d[_i : _i + 32],
+                    __import__("hmac").new(
+                        _string_key,
+                        _nonce + (_i // 32).to_bytes(4, "big"),
+                        __import__("hashlib").sha256,
+                    ).digest(),
+                )
             )
-        )
     return _o.decode("utf-8", "surrogatepass")
 ```
 
-Each string carries an independent 8-byte nonce; the module carries one random
-32-byte key.  Set `codec = "xor"` for the legacy per-string XOR+Base64 format.
-Both codecs are deterministic from the seed and the mapping.  The decoder is
+Each chunk carries an independent 8-byte nonce; the module carries one random
+32-byte key.  Set `codec = "xor"` for the legacy per-chunk XOR+Base64 format
+(the key array is passed alongside the payload array).
+
+`decoder_variants` (1–8) emits that many semantically equivalent runtime
+decoders and assigns one to every call site, so a single decoder signature or
+AST pattern does not cover the file:
+
+```toml
+[python.strings]
+min_length = 1
+codec = "hmac"          # or "xor"
+chunk_size = 16         # bytes per encrypted chunk; 0 = one payload
+decoder_variants = 3    # 1..8
+```
+
+Mode presets choose `safe` 32/2, `balanced` 16/3, `aggressive` 8/4, and
+`maximum` 4/5 for chunk size / decoder variants.  Both codecs and all decoder
+variants are deterministic from the seed and the mapping.  The decoders are
 inserted after the module docstring and `from __future__` imports but before
 executable code.
+
+The JavaScript backend implements the same chunking and polymorphic-decoder
+scheme in `bridge/obfuscate.js`; `[javascript.strings]` accepts the same three
+keys.
 
 The pass deliberately leaves protocol strings readable to preserve behaviour:
 
@@ -559,6 +589,20 @@ debug-only local and parameter names.  The following are deliberately skipped:
 * native methods;
 * `main` (and any names listed in `rename.preserve`).
 
+Optional whole-program class renaming is controlled by `rename.classes`:
+
+* `"none"` (default) keeps every class name;
+* `"package"` renames package-private classes only — they cannot be referenced
+  from another package without reflection;
+* `"all"` also renames public classes, which is only safe for a closed-world
+  build where every caller is obfuscated together.
+
+In all modes, system classes, serializable classes, records, and preserved names
+are skipped.  Renamed `.class` files (and `.class` entries inside a `.jar`) are
+written under their new names, and `CONSTANT_Class`, descriptors, generic
+signatures, `InnerClasses`, and nest references are rewritten.  Class names in
+string literals or annotations are not rewritten.
+
 Example:
 
 ```toml
@@ -568,25 +612,32 @@ passes = ["rename"]
 
 [java.rename]
 members = "private"   # or "none"
+classes = "package"   # "none" | "package" | "all"
 locals = false
 preserve = ["main"]
 ```
 
-`members = "package"` is intentionally rejected: package-wide renaming needs
-whole-program hierarchy analysis to stay sound.  Java supports only the `rename`
-pass; modes that require strings/opaque/flatten raise `UnsupportedPassError`.
+`members` accepts only `"private"` or `"none"`: package-wide *member* renaming
+would need whole-program hierarchy analysis to stay sound.  Java supports only
+the `rename` pass; modes that require strings/opaque/flatten raise
+`UnsupportedPassError`.
 
-### C# (implemented, Roslyn source)
+### C# (implemented, Roslyn source and Mono.Cecil assemblies)
 
-The C# plugin drives a small .NET tool built from the Roslyn assemblies that ship
-inside the .NET SDK, so no NuGet download is required.  The tool keeps a semantic
-model, which makes renaming reference-safe across scopes, shadowing, `var`,
-tuples, pattern variables, query clauses, local functions, and object
-initializers.
+The C# plugin drives a small .NET tool with two front ends:
 
-Default `rename` renames local variables, query variables, local functions, and
-parameters of non-public members.  `rename.members = true` additionally renames
-private fields and private methods.  The following are skipped:
+* **source** (`.cs`) uses the Roslyn assemblies that ship inside the .NET SDK.
+  The tool keeps a semantic model, which makes renaming reference-safe across
+  scopes, shadowing, `var`, tuples, pattern variables, query clauses, local
+  functions, and object initializers;
+* **assemblies** (`.dll`, `.exe`) use `Mono.Cecil` to rewrite metadata directly.
+  The project restores `Mono.Cecil` from NuGet on first build; the tool refuses
+  strong-named and mixed-mode assemblies instead of producing a broken file.
+
+Default source `rename` renames local variables, query variables, local
+functions, and parameters of non-public members.  `rename.members = true`
+additionally renames private fields and private methods.  The following are
+skipped:
 
 * public/protected/internal parameters (named-argument call sites);
 * record types, partial types, and compiler-generated symbols;
@@ -606,6 +657,23 @@ members = false
 preserve = ["value"]
 ```
 
+For an assembly input the same options apply to metadata names:
+
+* `members = true` renames private fields and private ordinary methods;
+* `parameters = true` renames parameter names of private methods;
+* public/internal members, constructors, `Main`, virtual/override methods,
+  P/Invoke and runtime methods, special-name accessors, members with custom
+  attributes, and compiler-generated names are preserved;
+* serializable types, enums, interfaces, delegates, and types carrying
+  serialization interfaces are skipped;
+* local variable names are not rewritten: without a portable PDB they are debug
+  data outside the assembly metadata (`locals` produces an explicit warning).
+
+The pipeline writes the rewritten assembly next to the other outputs but does
+not copy adjacent files such as `*.runtimeconfig.json`, `*.deps.json`, or native
+dependencies.  Build a runnable output directory by copying those files (or
+publish the project) when the assembly is an application.
+
 The tool is discovered from `PROTEUS_CSHARP_TOOL`, the bundled `bridge/csharp/bin`
 directory, or `~/.proteus/csharp`, and is rebuilt when its sources are newer.
 Set `PROTEUS_DOTNET` to select a specific `dotnet` executable and
@@ -615,7 +683,9 @@ JavaScript bridge.  C# supports only the `rename` pass.
 
 Reflection, serialization attributes, XAML/designer wiring, and `nameof`-based
 protocols still observe original member names; enable `members` only for code
-you control end to end.
+you control end to end.  Strong-named assemblies keep their identity and must be
+re-signed after a rename in a dedicated step; this backend currently rejects
+them.
 
 ---
 
@@ -677,12 +747,15 @@ PYTHONPATH=src python -m unittest discover -s tests -v
   the mapping and seed are build secrets.
 * JavaScript requires Node.js on `PATH` unless the executable was built with
   `packaging/bundle_node.py`.
-* Java renames only private bytecode members plus optional debug names.  Public
-  API names, class names, reflection lookups, and serialization are preserved by
-  skipping them, which also limits how much obfuscation Java receives.
-* C# renames source-level locals/parameters and (opt-in) private members.  It is
-  not an assembly rewriter: the project must be rebuilt after obfuscation, and
-  reflection/serialization/XAML lookups still see original names.
+* Java renames private bytecode members plus optional debug names and opt-in
+  package/all class names.  Class renaming is closed-world: reflection lookups,
+  serialization, string-literal class names, and annotations are not rewritten,
+  which limits how much obfuscation Java receives.
+* C# source mode renames source-level locals/parameters and (opt-in) private
+  members; the project must be rebuilt after obfuscation.  C# assembly mode
+  rewrites private metadata names with Mono.Cecil, refuses strong-named and
+  mixed-mode assemblies, and leaves local debug names, public members, and
+  reflection/serialization lookups untouched.
 * JavaScript flattening is conservative and applies only to straight-line
   function bodies.
 * Selecting a mode in the GUI resets the pass checkboxes and option fields to the

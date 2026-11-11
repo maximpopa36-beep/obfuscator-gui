@@ -1,10 +1,11 @@
-"""C# plugin backed by a small Roslyn tool.
+"""C# plugin backed by a small .NET tool.
 
-The .NET SDK ships Roslyn (``Microsoft.CodeAnalysis.CSharp.dll``), so the tool
-can be built without NuGet access.  The tool uses a semantic model to rename
-local variables, query variables, local functions, and (opt-in) private fields
-and methods.  Public/protected parameter names are preserved so named-argument
-call sites outside the input do not break.
+The tool has two backends and one long-lived NDJSON process:
+
+* source files (``.cs``) are parsed with Roslyn from the .NET SDK, so the local
+  renamer can use a semantic model;
+* compiled assemblies (``.dll``/``.exe``) are rewritten with Mono.Cecil, which
+  changes private metadata names without touching IL offsets.
 
 The tool runs in a long-lived NDJSON mode, mirroring the JavaScript bridge: one
 process per build, one JSON request and response per file.
@@ -12,6 +13,7 @@ process per build, one JSON request and response per file.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -41,12 +43,15 @@ _TOOL_TIMEOUT = 180.0
 _STDERR_LIMIT = 40
 _DLL_NAME = "Proteus.CSharpObfuscator.dll"
 _PROJECT_NAME = "Proteus.CSharpObfuscator.csproj"
+_BINARY_EXTENSIONS = frozenset({".dll", ".exe"})
 
 
 @dataclass(slots=True)
 class _CSUnit:
     code: str
     filename: str
+    binary: bool = False
+    data: bytes | None = None
 
 
 def _dotnet_executable() -> str | None:
@@ -198,7 +203,10 @@ def _ensure_tool() -> Path:
         if project is None:
             return existing
         newest_source = max(
-            (path.stat().st_mtime for path in project.parent.glob("*.cs")),
+            (
+                path.stat().st_mtime
+                for path in (*project.parent.glob("*.cs"), project)
+            ),
             default=0.0,
         )
         if existing.stat().st_mtime >= newest_source:
@@ -365,9 +373,9 @@ class _ToolProcess:
 
 class CSharpObfuscator(Obfuscator):
     language = "csharp"
-    extensions = (".cs",)
+    extensions = (".cs", ".dll", ".exe")
     capabilities = frozenset({"rename"})
-    display_name = "C# (Roslyn local renamer)"
+    display_name = "C# (Roslyn source / Cecil assembly renamer)"
 
     def __init__(self, options: Mapping[str, Any] | None = None) -> None:
         super().__init__(options)
@@ -405,7 +413,7 @@ class CSharpObfuscator(Obfuscator):
             )
         if _existing_tool() is None and _project_file() is None:
             raise UnsupportedLanguageError(
-                "language 'csharp' is not supported: the Roslyn tool is missing; "
+                "language 'csharp' is not supported: the C# tool is missing; "
                 "set PROTEUS_CSHARP_TOOL or install the .NET SDK"
             )
 
@@ -415,6 +423,12 @@ class CSharpObfuscator(Obfuscator):
         self._tool = _ToolProcess(_dotnet_executable() or "dotnet", _ensure_tool())
 
     def parse(self, unit: SourceUnit, ctx: TransformContext) -> _CSUnit:
+        if Path(unit.relative_path).suffix.lower() in _BINARY_EXTENSIONS:
+            return _CSUnit(
+                code=base64.b64encode(unit.raw).decode("ascii"),
+                filename=unit.relative_path,
+                binary=True,
+            )
         try:
             code = unit.raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
@@ -443,15 +457,31 @@ class CSharpObfuscator(Obfuscator):
             ctx.warn(str(warning))
         names = response.get("names", [])
         if not isinstance(names, list):
-            raise TransformError("C# Roslyn tool returned invalid name records")
+            raise TransformError("C# tool returned invalid name records")
         for item in names:
             self._record_name(ctx, unit.relative_path, item)
         code = response.get("code")
         if not isinstance(code, str):
-            raise TransformError("C# Roslyn tool returned no code")
-        return _CSUnit(code=code, filename=unit.relative_path)
+            raise TransformError("C# tool returned no code")
+        result = _CSUnit(code=code, filename=unit.relative_path, binary=tree.binary)
+        if tree.binary:
+            try:
+                result.data = base64.b64decode(code, validate=True)
+            except ValueError as exc:
+                raise TransformError(
+                    f"C# tool returned invalid base64 assembly data: {exc}"
+                ) from exc
+        return result
 
     def emit(self, tree: _CSUnit, unit: SourceUnit, ctx: TransformContext) -> EmittedUnit:
+        if tree.binary:
+            if not tree.data:
+                raise TransformError("C# assembly transform produced no data")
+            return EmittedUnit(
+                data=tree.data,
+                preview=f"C# assembly: {len(tree.data)} bytes rewritten",
+                encoding="binary",
+            )
         text = tree.code
         if not text.endswith("\n"):
             text += "\n"
@@ -460,7 +490,11 @@ class CSharpObfuscator(Obfuscator):
     def validate(
         self, emitted: EmittedUnit, unit: SourceUnit, ctx: TransformContext
     ) -> None:
-        if not emitted.text.strip():
+        if emitted.data is not None:
+            if len(emitted.data) < 2 or emitted.data[:2] != b"MZ":
+                raise TransformError("generated C# assembly is not a PE file")
+            return
+        if not (emitted.text or "").strip():
             raise TransformError("generated C# is empty")
 
     def close(self) -> None:

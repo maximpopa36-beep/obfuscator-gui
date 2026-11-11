@@ -483,6 +483,118 @@ class ClassFile:
             renamed += 1
         return renamed
 
+    def rename_class_names(self, renames: Mapping[str, str]) -> int:
+        """Rewrite ``CONSTANT_Class`` entries for renamed classes.
+
+        Every reference in the constant pool (``this_class``, ``super_class``,
+        interfaces, field/method owners, nestmates, annotations, stack-map
+        entries) points at one of these constants, so updating them is enough
+        for the JVM to resolve the new name.
+        """
+
+        if not renames:
+            return 0
+        renamed = 0
+        original_length = len(self.constants)
+        for index in range(1, original_length):
+            entry = self.constants[index]
+            if entry is None or entry.tag != _CP_CLASS:
+                continue
+            old = self.utf8(entry.a)
+            new = renames.get(old)
+            if new is None and "[" in old:
+                rewritten = _rewrite_descriptor(old, renames)
+                if rewritten != old:
+                    new = rewritten
+            if new is not None:
+                entry.a = self.add_utf8(new)
+                renamed += 1
+        return renamed
+
+    def rewrite_descriptors(self, renames: Mapping[str, str]) -> int:
+        """Rewrite class names inside field/method descriptors and signatures."""
+
+        if not renames:
+            return 0
+        renamed = 0
+
+        def rewrite_index(index: int) -> tuple[int, int]:
+            text = self.utf8(index)
+            changed = _rewrite_descriptor(text, renames)
+            if changed == text:
+                return index, 0
+            return self.add_utf8(changed), 1
+
+        for member in (*self.fields, *self.methods):
+            member.descriptor_index, count = rewrite_index(member.descriptor_index)
+            renamed += count
+            for attribute in member.attributes:
+                if self.attribute_name(attribute) == "Signature":
+                    attribute.data, count = _rewrite_signature_attribute(
+                        attribute.data, self, renames
+                    )
+                    renamed += count
+
+        for attribute in self.attributes:
+            if self.attribute_name(attribute) == "Signature":
+                attribute.data, count = _rewrite_signature_attribute(
+                    attribute.data, self, renames
+                )
+                renamed += count
+
+        original_length = len(self.constants)
+        for index in range(1, original_length):
+            entry = self.constants[index]
+            if entry is None:
+                continue
+            if entry.tag == _CP_NAME_AND_TYPE:
+                entry.b, count = rewrite_index(entry.b)
+                renamed += count
+            elif entry.tag == _CP_METHOD_TYPE:
+                entry.a, count = rewrite_index(entry.a)
+                renamed += count
+        return renamed
+
+    def rewrite_inner_class_names(self, renames: Mapping[str, str]) -> int:
+        """Refresh ``InnerClasses`` simple names after a class rename."""
+
+        if not renames:
+            return 0
+        generated = set(renames.values())
+        renamed = 0
+        for attribute in self.attributes:
+            if self.attribute_name(attribute) != "InnerClasses":
+                continue
+            if len(attribute.data) < 2:
+                raise ParseError("malformed InnerClasses attribute")
+            count = struct.unpack(">H", attribute.data[:2])[0]
+            if len(attribute.data) != 2 + count * 8:
+                raise ParseError("malformed InnerClasses attribute")
+            entries = []
+            for index in range(count):
+                offset = 2 + index * 8
+                entries.append(
+                    list(struct.unpack(">HHHH", attribute.data[offset : offset + 8]))
+                )
+            changed = False
+            for entry in entries:
+                inner_index, outer_index, name_index, flags = entry
+                if inner_index == 0:
+                    continue
+                inner_name = self.class_name(inner_index)
+                if inner_name not in generated:
+                    continue
+                simple = inner_name.rsplit("$", 1)[-1].rsplit("/", 1)[-1]
+                entry[2] = self.add_utf8(simple)
+                changed = True
+            if changed:
+                payload = struct.pack(">H", count)
+                for entry in entries:
+                    payload += struct.pack(">HHHH", *entry)
+                attribute.data = payload
+                renamed += 1
+        return renamed
+
     def rename_debug_names(
         self,
         *,
@@ -715,6 +827,141 @@ def _local_name(
     )
     cache[original] = generated
     return generated
+
+
+# ------------------------------------------------------------------- names
+
+
+def _rewrite_descriptor(text: str, renames: Mapping[str, str]) -> str:
+    """Replace class names in a JVM descriptor (``Lpkg/Name;``)."""
+
+    if "L" not in text:
+        return text
+    output: list[str] = []
+    changed = False
+    index = 0
+    while index < len(text):
+        if text[index] == "L":
+            end = text.find(";", index + 1)
+            if end < 0:
+                break
+            name = text[index + 1 : end]
+            new = renames.get(name, name)
+            if new != name:
+                changed = True
+            output.append("L" + new + ";")
+            index = end + 1
+        else:
+            output.append(text[index])
+            index += 1
+    return "".join(output) if changed else text
+
+
+def _rewrite_signature(
+    text: str, renames: Mapping[str, str]
+) -> str:
+    """Replace class names in a generic signature.
+
+    Signatures use ``.`` between an outer and an inner class where descriptors
+    use ``$``.  The mapper therefore looks up the ``$`` form and converts the
+    replacement back to signature syntax.
+    """
+
+    if "L" not in text:
+        return text
+    output: list[str] = []
+    changed = False
+    index = 0
+    while index < len(text):
+        if text[index] == "L":
+            end = index + 1
+            while end < len(text) and text[end] not in ";<":
+                end += 1
+            name = text[index + 1 : end]
+            lookup = name.replace(".", "$")
+            new = renames.get(lookup)
+            if new is not None:
+                new = new.replace("$", ".")
+                changed = True
+            else:
+                new = name
+            output.append("L" + new)
+            index = end
+        else:
+            output.append(text[index])
+            index += 1
+    return "".join(output) if changed else text
+
+
+def _rewrite_signature_attribute(
+    data: bytes, class_file: ClassFile, renames: Mapping[str, str]
+) -> tuple[bytes, int]:
+    if len(data) != 2:
+        return data, 0
+    index = struct.unpack(">H", data)[0]
+    text = class_file.utf8(index)
+    changed = _rewrite_signature(text, renames)
+    if changed == text:
+        return data, 0
+    return struct.pack(">H", class_file.add_utf8(changed)), 1
+
+
+_SYSTEM_CLASS_PREFIXES = (
+    "java/",
+    "javax/",
+    "jdk/",
+    "sun/",
+    "com/sun/",
+    "org/omg/",
+    "org/w3c/",
+)
+
+
+def plan_class_names(
+    class_files: Iterable[ClassFile],
+    *,
+    mapping,
+    language: str = "java",
+    preserve: Iterable[str] = (),
+    mode: str = "package",
+) -> dict[str, str]:
+    """Return whole-program class renames for a closed-world Java build.
+
+    Only classes present in the input set are considered.  Public classes are
+    renamed only in ``all`` mode; ``package`` mode limits class renaming to
+    package-private classes, which cannot be referenced from another package
+    without reflection.  Serializable and record classes keep their names for
+    the same reason member renaming is skipped for them.
+    """
+
+    preserve_names = set(preserve)
+    classes = list(class_files)
+    reserved = {class_file.name for class_file in classes}
+    renames: dict[str, str] = {}
+    for class_file in classes:
+        name = class_file.name
+        simple = name.rsplit("/", 1)[-1]
+        if name.startswith(_SYSTEM_CLASS_PREFIXES):
+            continue
+        if name.endswith(("module-info", "package-info")):
+            continue
+        if simple in preserve_names or name in preserve_names:
+            continue
+        attributes = class_file.attribute_names()
+        if "Record" in attributes:
+            continue
+        if "java/io/Serializable" in class_file.interface_names():
+            continue
+        if mode == "package" and class_file.access_flags & ACC_PUBLIC:
+            continue
+        renames[name] = mapping.mangle(
+            language=language,
+            namespace="java:classes",
+            original=name,
+            kind="class",
+            reserved=reserved,
+        )
+    return renames
 
 
 # --------------------------------------------------------------------- plans

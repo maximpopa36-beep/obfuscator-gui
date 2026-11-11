@@ -37,6 +37,9 @@ public class Main {
         Runnable task = () -> System.out.println(app.compute(1));
         task.run();
         System.out.println(new Nested().call());
+        Object[] values = new Nested[1];
+        values[0] = new Nested();
+        System.out.println(((Nested[]) values).length);
         System.out.println(app.calls);
     }
 
@@ -199,6 +202,38 @@ class JavaPluginTests(unittest.TestCase):
                 for member in (*entry.class_file.fields, *entry.class_file.methods)
             }
             self.assertNotIn("secretCounter", names)
+
+    def test_renames_package_private_classes_and_updates_output_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes = self._compile(root)
+            expected = self._run(classes)
+            config = self._config(
+                root,
+                classes,
+                plugin_options={
+                    "rename": {
+                        "members": "private",
+                        "locals": True,
+                        "classes": "package",
+                        "preserve": ["main"],
+                    }
+                },
+            )
+            result = ObfuscationPipeline(config).run()
+            self.assertEqual(result.errors, ())
+            output_dir = root / "dist"
+            names = {path.name for path in output_dir.glob("*.class")}
+            self.assertIn("Main.class", names)
+            self.assertNotIn("Main$Nested.class", names)
+            self.assertEqual(self._run(output_dir), expected)
+
+            renamed_nested = next(
+                path for path in output_dir.glob("*.class") if path.name != "Main.class"
+            )
+            parsed = ClassFile.parse(renamed_nested.read_bytes())
+            self.assertFalse(parsed.name.startswith("Main$"))
+            self.assertIn("class", (root / "mapping.json").read_text(encoding="utf-8"))
 
     def test_serializable_classes_are_left_alone(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

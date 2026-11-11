@@ -57,9 +57,17 @@ def _preset(
     module_symbols: bool = False,
     module_variables: bool = False,
     strings_min_length: int = 1,
+    strings_chunk_size: int = 16,
+    decoder_variants: int = 3,
     opaque_probability: float = 0.25,
     flatten_min_statements: int = 3,
 ) -> ModePreset:
+    strings = {
+        "min_length": strings_min_length,
+        "codec": "hmac",
+        "chunk_size": strings_chunk_size,
+        "decoder_variants": decoder_variants,
+    }
     return ModePreset(
         name=name,
         title=title,
@@ -76,7 +84,7 @@ def _preset(
                     "preserve_patterns": ["__*__"],
                     "skip_dynamic_modules": True,
                 },
-                "strings": {"min_length": strings_min_length, "codec": "hmac"},
+                "strings": strings,
                 "opaque": {"probability": opaque_probability},
                 "flatten": {"min_statements": flatten_min_statements},
             }
@@ -89,7 +97,7 @@ def _preset(
                             "preserve": ["main"],
                             "preserve_patterns": ["__*__"],
                         },
-                        "strings": {"min_length": strings_min_length},
+                        "strings": dict(strings),
                         "opaque": {"probability": opaque_probability},
                         "flatten": {"min_statements": flatten_min_statements},
                     }
@@ -126,6 +134,8 @@ MODES: dict[str, ModePreset] = {
         "Lowest compatibility risk. Not intended to resist a determined analyst.",
         ("rename", "strings"),
         strings_min_length=2,
+        strings_chunk_size=32,
+        decoder_variants=2,
         opaque_probability=0.0,
     ),
     "balanced": _preset(
@@ -136,6 +146,8 @@ MODES: dict[str, ModePreset] = {
         "Module-level functions/classes keep their names, so external imports "
         "remain valid.",
         ("rename", "opaque", "strings"),
+        strings_chunk_size=16,
+        decoder_variants=3,
         opaque_probability=0.25,
     ),
     "aggressive": _preset(
@@ -147,6 +159,8 @@ MODES: dict[str, ModePreset] = {
         "exact in-tree imports; dynamic imports still require a manual review.",
         ("flatten", "rename", "opaque", "strings"),
         module_symbols=True,
+        strings_chunk_size=8,
+        decoder_variants=4,
         opaque_probability=0.75,
         flatten_min_statements=3,
     ),
@@ -160,6 +174,8 @@ MODES: dict[str, ModePreset] = {
         ("flatten", "rename", "opaque", "strings"),
         module_symbols=True,
         module_variables=True,
+        strings_chunk_size=4,
+        decoder_variants=5,
         opaque_probability=1.0,
         flatten_min_statements=2,
     ),

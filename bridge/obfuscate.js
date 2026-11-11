@@ -306,13 +306,54 @@ function shouldEncrypt(path) {
   return true;
 }
 
-function decoderSource(name) {
+function decoderSource(name, variant) {
+  variant = variant % 3;
+  if (variant === 1) {
+    return (
+      "function " +
+      name +
+      "(_p, _k) {" +
+      'var _s = "", _o, _j = 0;' +
+      "for (var _i = 0; _i < _p.length; _i++) _s += atob(_p[_i]);" +
+      " _o = new Uint8Array(_s.length);" +
+      "for (var _i = 0; _i < _p.length; _i++) {" +
+      "var _b = atob(_p[_i]);" +
+      "for (var _n = 0; _n < _b.length; _n++) { _o[_j] = _s.charCodeAt(_j) ^ _k[_i]; _j++; }" +
+      "}" +
+      "return new TextDecoder().decode(_o);" +
+      "}"
+    );
+  }
+  if (variant === 2) {
+    return (
+      "function " +
+      name +
+      "(_p, _k) {" +
+      "var _parts = [];" +
+      "for (var _i = 0; _i < _p.length; _i++) {" +
+      "var _b = atob(_p[_i]), _c = new Uint8Array(_b.length);" +
+      "for (var _n = 0; _n < _b.length; _n++) _c[_n] = _b.charCodeAt(_n) ^ _k[_i];" +
+      "_parts.push(_c);" +
+      "}" +
+      "var _size = 0;" +
+      "for (var _i = 0; _i < _parts.length; _i++) _size += _parts[_i].length;" +
+      "var _o = new Uint8Array(_size), _j = 0;" +
+      "for (var _i = 0; _i < _parts.length; _i++) { _o.set(_parts[_i], _j); _j += _parts[_i].length; }" +
+      "return new TextDecoder().decode(_o);" +
+      "}"
+    );
+  }
   return (
     "function " +
     name +
-    "(_s, _k) {" +
-    "var _b = atob(_s), _o = new Uint8Array(_b.length);" +
-    "for (var _i = 0; _i < _b.length; _i++) _o[_i] = _b.charCodeAt(_i) ^ _k;" +
+    "(_p, _k) {" +
+    "var _size = 0;" +
+    "for (var _i = 0; _i < _p.length; _i++) _size += atob(_p[_i]).length;" +
+    "var _o = new Uint8Array(_size), _j = 0;" +
+    "for (var _i = 0; _i < _p.length; _i++) {" +
+    "var _b = atob(_p[_i]);" +
+    "for (var _n = 0; _n < _b.length; _n++) _o[_j++] = _b.charCodeAt(_n) ^ _k[_i];" +
+    "}" +
     "return new TextDecoder().decode(_o);" +
     "}"
   );
@@ -321,19 +362,50 @@ function decoderSource(name) {
 function applyStrings(ctx, options) {
   const opts = options.strings || {};
   const minLength = typeof opts.min_length === "number" ? opts.min_length : 1;
-  const decoderName = newName(ctx, "string_decoder", "runtime");
+  const chunkSize =
+    typeof opts.chunk_size === "number" && opts.chunk_size >= 0
+      ? Math.floor(opts.chunk_size)
+      : 16;
+  let variantCount =
+    typeof opts.decoder_variants === "number" ? Math.floor(opts.decoder_variants) : 3;
+  variantCount = Math.max(1, Math.min(8, variantCount));
+  const decoderNames = [];
+  for (let index = 0; index < variantCount; index++) {
+    decoderNames.push(
+      newName(ctx, index === 0 ? "string_decoder" : "string_decoder_" + index, "runtime")
+    );
+  }
   let count = 0;
 
   traverse(ctx.ast, {
     StringLiteral(p) {
       if (p.node.value.length < minLength || !shouldEncrypt(p)) return;
-      const key = 1 + Math.floor(ctx.rng() * 255);
       const bytes = Buffer.from(p.node.value, "utf8");
-      const encoded = Buffer.from(bytes.map((byte) => byte ^ key)).toString("base64");
+      const parts = [];
+      let offset = 0;
+      if (chunkSize <= 0 || bytes.length <= 1) {
+        parts.push(bytes);
+      } else {
+        while (offset < bytes.length) {
+          const size = 1 + Math.floor(ctx.rng() * chunkSize);
+          parts.push(bytes.subarray(offset, offset + size));
+          offset += size;
+        }
+      }
+      const encoded = [];
+      const keys = [];
+      for (const part of parts) {
+        const key = 1 + Math.floor(ctx.rng() * 255);
+        const body = Buffer.from(part.map((byte) => byte ^ key)).toString("base64");
+        encoded.push(t.stringLiteral(body));
+        keys.push(t.numericLiteral(key));
+      }
+      const decoderName =
+        decoderNames[Math.floor(ctx.rng() * decoderNames.length)];
       p.replaceWith(
         t.callExpression(t.identifier(decoderName), [
-          t.stringLiteral(encoded),
-          t.numericLiteral(key),
+          t.arrayExpression(encoded),
+          t.arrayExpression(keys),
         ])
       );
       count += 1;
@@ -344,8 +416,14 @@ function applyStrings(ctx, options) {
   });
 
   if (count > 0) {
-    const decoder = parseCode(decoderSource(decoderName), "decoder.js").program.body[0];
-    ctx.ast.program.body.unshift(decoder);
+    const decoders = [];
+    for (let index = 0; index < decoderNames.length; index++) {
+      decoders.push(
+        parseCode(decoderSource(decoderNames[index], index), "decoder.js").program
+          .body[0]
+      );
+    }
+    ctx.ast.program.body.unshift(...decoders);
   }
 }
 

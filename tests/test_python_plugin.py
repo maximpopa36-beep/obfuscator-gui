@@ -224,6 +224,65 @@ if __name__ == "__main__":
                 options={"strings": {"codec": "rot13"}},
             )
 
+    def test_chunking_and_variants_round_trip(self) -> None:
+        source = '''def main():
+    for value in ("abcdefghijklmnopqrstuvwxyz", "Привет, мир", "x"):
+        print(value)
+'''
+        for codec in ("hmac", "xor"):
+            for chunk_size in (0, 1, 4, 32):
+                for variants in (1, 3, 8):
+                    with self.subTest(
+                        codec=codec, chunk_size=chunk_size, variants=variants
+                    ):
+                        output, _ = obfuscate(
+                            source,
+                            passes=("strings",),
+                            options={
+                                "strings": {
+                                    "codec": codec,
+                                    "chunk_size": chunk_size,
+                                    "decoder_variants": variants,
+                                }
+                            },
+                        )
+                        self.assertEqual(run_python(source), run_python(output))
+                        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", output)
+
+    def test_multiple_decoders_are_emitted(self) -> None:
+        import ast
+
+        source = 'def main():\n    print("secret-value")\n'
+        output, _ = obfuscate(
+            source,
+            passes=("strings",),
+            options={"strings": {"decoder_variants": 4}},
+        )
+        functions = [
+            node.name
+            for node in ast.parse(output).body
+            if isinstance(node, ast.FunctionDef)
+        ]
+        self.assertEqual(len([name for name in functions if name != "main"]), 4)
+        self.assertEqual(run_python(source), run_python(output))
+
+    def test_invalid_string_options_are_rejected(self) -> None:
+        from proteus.core.errors import ConfigError
+
+        for options in (
+            {"chunk_size": -1},
+            {"decoder_variants": 0},
+            {"decoder_variants": 9},
+            {"unknown": 1},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(ConfigError):
+                    obfuscate(
+                        "print('x')\n",
+                        passes=("strings",),
+                        options={"strings": options},
+                    )
+
 
 class PythonOpaqueTests(unittest.TestCase):
     def test_opaque_predicate_is_always_true_and_runs_once(self) -> None:

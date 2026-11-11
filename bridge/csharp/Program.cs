@@ -30,7 +30,7 @@ internal sealed record NameRecord(
     string Kind
 );
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -112,6 +112,11 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(request.Code))
         {
             throw new InvalidOperationException("request.code is empty");
+        }
+
+        if (IsAssemblyPath(request.Filename))
+        {
+            return TransformAssembly(request);
         }
 
         var options = ParseOptions(request.Options);

@@ -245,7 +245,10 @@ class ObfuscationPipeline:
 
         target = None
         if not cfg.dry_run:
-            target = self._target_for(unit)
+            if emitted.relative_path:
+                target = self._safe_output_path(emitted.relative_path)
+            else:
+                target = self._target_for(unit)
             target.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_write(target, payload)
 

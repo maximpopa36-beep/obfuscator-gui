@@ -13,8 +13,9 @@ from ...core.context import TransformContext
 from ...core.errors import ConfigError
 from .util import collect_identifiers, is_docstring_statement
 
-_KNOWN_KEYS = {"min_length", "codec"}
+_KNOWN_KEYS = {"min_length", "codec", "chunk_size", "decoder_variants"}
 _CODECS = {"hmac", "xor"}
+_MAX_VARIANTS = 8
 
 # These names are part of a protocol, not payload data.  Encrypting their
 # strings changes class layout, documentation, or typing metadata.
@@ -36,6 +37,12 @@ _TYPE_HELPERS = {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "cast"}
 class StringOptions:
     min_length: int = 1
     codec: str = "hmac"
+    # Split each literal into encrypted chunks of at most this many UTF-8 bytes.
+    # 0 keeps a single payload per literal.
+    chunk_size: int = 16
+    # Number of semantically equivalent runtime decoders.  Each call site uses
+    # one of them, which makes a single decoder signature/AST pattern useless.
+    decoder_variants: int = 3
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "StringOptions":
@@ -52,7 +59,31 @@ class StringOptions:
             raise ConfigError(
                 "python.strings.codec must be one of: " + ", ".join(sorted(_CODECS))
             )
-        return cls(min_length=value, codec=codec)
+        chunk_size = raw.get("chunk_size", 16)
+        if (
+            not isinstance(chunk_size, int)
+            or isinstance(chunk_size, bool)
+            or chunk_size < 0
+        ):
+            raise ConfigError(
+                "python.strings.chunk_size must be a non-negative integer"
+            )
+        variants = raw.get("decoder_variants", 3)
+        if (
+            not isinstance(variants, int)
+            or isinstance(variants, bool)
+            or not 1 <= variants <= _MAX_VARIANTS
+        ):
+            raise ConfigError(
+                "python.strings.decoder_variants must be an integer between 1 and "
+                f"{_MAX_VARIANTS}"
+            )
+        return cls(
+            min_length=value,
+            codec=codec,
+            chunk_size=chunk_size,
+            decoder_variants=variants,
+        )
 
 
 def encrypt_strings(
@@ -60,10 +91,14 @@ def encrypt_strings(
 ) -> ast.Module:
     protected = _protected_string_ids(tree)
     reserved = collect_identifiers(tree)
-    decoder_name = ctx.unique_name("string_decoder", reserved=reserved)
+    decoder_names = [ctx.unique_name("string_decoder", reserved=reserved)]
+    for index in range(1, options.decoder_variants):
+        decoder_names.append(
+            ctx.unique_name(f"string_decoder_{index}", reserved=reserved)
+        )
     key_name = ctx.unique_name("string_key", reserved=reserved)
     transformer = _StringTransformer(
-        protected, ctx, options, decoder_name, key_name
+        protected, ctx, options, decoder_names, key_name
     )
     tree = transformer.visit(tree)
     if transformer.count == 0:
@@ -72,10 +107,11 @@ def encrypt_strings(
     insertion: list[ast.stmt] = []
     if options.codec == "hmac":
         insertion.append(_make_key_assignment(key_name, transformer.key))
-        decoder = _make_hmac_decoder(decoder_name, key_name)
-    else:
-        decoder = _make_xor_decoder(decoder_name)
-    insertion.append(decoder)
+    for index, name in enumerate(decoder_names):
+        if options.codec == "hmac":
+            insertion.append(_make_hmac_decoder(name, key_name, index))
+        else:
+            insertion.append(_make_xor_decoder(name, index))
 
     body = list(tree.body)
     index = _insertion_index(body)
@@ -126,13 +162,13 @@ class _StringTransformer(ast.NodeTransformer):
         protected: set[int],
         ctx: TransformContext,
         options: StringOptions,
-        decoder_name: str,
+        decoder_names: list[str],
         key_name: str,
     ) -> None:
         self.protected = protected
         self.ctx = ctx
         self.options = options
-        self.decoder_name = decoder_name
+        self.decoder_names = decoder_names
         self.rng = ctx.rng("strings")
         self.key = self.rng.randbytes(32)
         self.key_name = key_name
@@ -148,18 +184,36 @@ class _StringTransformer(ast.NodeTransformer):
             and node.value
         ):
             payload = node.value.encode("utf-8", "surrogatepass")
+            parts = _split_payload(payload, self.options.chunk_size, self.rng)
+            encoded: list[str] = []
+            extras: list[Any] = []
             if self.options.codec == "hmac":
-                nonce = self.rng.randbytes(8)
-                ciphertext = _hmac_crypt(self.key, nonce, payload)
-                extra = ast.Constant(nonce.hex())
+                for part in parts:
+                    nonce = self.rng.randbytes(8)
+                    ciphertext = _hmac_crypt(self.key, nonce, part)
+                    encoded.append(base64.b64encode(ciphertext).decode("ascii"))
+                    extras.append(nonce.hex())
             else:
-                key = self.rng.randrange(1, 256)
-                ciphertext = bytes(byte ^ key for byte in payload)
-                extra = ast.Constant(key)
-            encoded = base64.b64encode(ciphertext).decode("ascii")
+                for part in parts:
+                    key = self.rng.randrange(1, 256)
+                    ciphertext = bytes(byte ^ key for byte in part)
+                    encoded.append(base64.b64encode(ciphertext).decode("ascii"))
+                    extras.append(key)
+            decoder_name = self.decoder_names[
+                self.rng.randrange(len(self.decoder_names))
+            ]
             call = ast.Call(
-                func=ast.Name(id=self.decoder_name, ctx=ast.Load()),
-                args=[ast.Constant(encoded), extra],
+                func=ast.Name(id=decoder_name, ctx=ast.Load()),
+                args=[
+                    ast.List(
+                        elts=[ast.Constant(item) for item in encoded],
+                        ctx=ast.Load(),
+                    ),
+                    ast.List(
+                        elts=[ast.Constant(item) for item in extras],
+                        ctx=ast.Load(),
+                    ),
+                ],
                 keywords=[],
             )
             self.count += 1
@@ -274,30 +328,106 @@ def _make_key_assignment(name: str, key: bytes) -> ast.stmt:
     return node
 
 
-def _make_hmac_decoder(name: str, key_name: str) -> ast.FunctionDef:
-    source = (
-        f"def {name}(_s, _n):\n"
-        "    _d = __import__('base64').b64decode(_s)\n"
-        "    _n = bytes.fromhex(_n)\n"
-        "    _o = bytearray()\n"
-        "    for _i in range(0, len(_d), 32):\n"
-        "        _o.extend(_a ^ _b for _a, _b in zip(_d[_i:_i + 32], "
-        "__import__('hmac').new("
-        f"{key_name}, _n + (_i // 32).to_bytes(4, 'big'), "
-        "__import__('hashlib').sha256).digest()))\n"
-        "    return _o.decode('utf-8', 'surrogatepass')\n"
-    )
+def _split_payload(
+    payload: bytes, chunk_size: int, rng: Any
+) -> list[bytes]:
+    if chunk_size <= 0 or len(payload) <= 1:
+        return [payload]
+    parts: list[bytes] = []
+    offset = 0
+    while offset < len(payload):
+        size = rng.randint(1, chunk_size)
+        parts.append(payload[offset : offset + size])
+        offset += size
+    return parts
+
+
+def _make_hmac_decoder(
+    name: str, key_name: str, variant: int = 0
+) -> ast.FunctionDef:
+    variant %= 3
+    if variant == 1:
+        source = (
+            f"def {name}(_s, _n):\n"
+            "    _parts = []\n"
+            "    for _p, _x in enumerate(_s):\n"
+            "        _d = __import__('base64').b64decode(_x)\n"
+            "        _nonce = bytes.fromhex(_n[_p])\n"
+            "        _stream = b''.join(\n"
+            "            __import__('hmac').new(\n"
+            f"                {key_name}, _nonce + _k.to_bytes(4, 'big'),\n"
+            "                __import__('hashlib').sha256).digest()\n"
+            "            for _k in range((len(_d) + 31) // 32))\n"
+            "        _parts.append(\n"
+            "            bytes(_a ^ _b for _a, _b in zip(_d, _stream)))\n"
+            "    return b''.join(_parts).decode('utf-8', 'surrogatepass')\n"
+        )
+    elif variant == 2:
+        source = (
+            f"def {name}(_s, _n):\n"
+            "    _o = bytearray()\n"
+            "    _hm = __import__('hmac').new\n"
+            "    _sha = __import__('hashlib').sha256\n"
+            "    _b64 = __import__('base64').b64decode\n"
+            "    for _p in range(len(_s)):\n"
+            "        _d = _b64(_s[_p])\n"
+            "        _nonce = bytes.fromhex(_n[_p])\n"
+            "        _stream = b''.join(\n"
+            f"            _hm({key_name}, _nonce + _c.to_bytes(4, 'big'), _sha).digest()\n"
+            "            for _c in range((len(_d) + 31) // 32))\n"
+            "        _o.extend(_d[_i] ^ _stream[_i] for _i in range(len(_d)))\n"
+            "    return _o.decode('utf-8', 'surrogatepass')\n"
+        )
+    else:
+        source = (
+            f"def {name}(_s, _n):\n"
+            "    _o = bytearray()\n"
+            "    for _p in range(len(_s)):\n"
+            "        _d = __import__('base64').b64decode(_s[_p])\n"
+            "        _nonce = bytes.fromhex(_n[_p])\n"
+            "        for _i in range(0, len(_d), 32):\n"
+            "            _o.extend(_a ^ _b for _a, _b in zip(\n"
+            "                _d[_i:_i + 32],\n"
+            "                __import__('hmac').new(\n"
+            f"                    {key_name}, _nonce + (_i // 32).to_bytes(4, 'big'),\n"
+            "                    __import__('hashlib').sha256).digest()))\n"
+            "    return _o.decode('utf-8', 'surrogatepass')\n"
+        )
     node = ast.parse(source).body[0]
     assert isinstance(node, ast.FunctionDef)
     return node
 
 
-def _make_xor_decoder(name: str) -> ast.FunctionDef:
-    source = (
-        f"def {name}(_s, _k):\n"
-        "    return bytes(_b ^ _k for _b in "
-        "__import__('base64').b64decode(_s)).decode('utf-8', 'surrogatepass')\n"
-    )
+def _make_xor_decoder(name: str, variant: int = 0) -> ast.FunctionDef:
+    variant %= 3
+    if variant == 1:
+        source = (
+            f"def {name}(_s, _k):\n"
+            "    return b''.join(\n"
+            "        bytes(_b ^ _k[_p] for _b in "
+            "__import__('base64').b64decode(_x))\n"
+            "        for _p, _x in enumerate(_s)\n"
+            "    ).decode('utf-8', 'surrogatepass')\n"
+        )
+    elif variant == 2:
+        source = (
+            f"def {name}(_s, _k):\n"
+            "    _o = bytearray()\n"
+            "    for _p in range(len(_s)):\n"
+            "        _d = __import__('base64').b64decode(_s[_p])\n"
+            "        for _i in range(len(_d)):\n"
+            "            _o.append(_d[_i] ^ _k[_p])\n"
+            "    return _o.decode('utf-8', 'surrogatepass')\n"
+        )
+    else:
+        source = (
+            f"def {name}(_s, _k):\n"
+            "    _o = bytearray()\n"
+            "    for _p in range(len(_s)):\n"
+            "        _o.extend(_b ^ _k[_p] for _b in "
+            "__import__('base64').b64decode(_s[_p]))\n"
+            "    return _o.decode('utf-8', 'surrogatepass')\n"
+        )
     node = ast.parse(source).body[0]
     assert isinstance(node, ast.FunctionDef)
     return node

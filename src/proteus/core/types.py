@@ -43,6 +43,10 @@ class EmittedUnit:
     encoding: str = "utf-8"
     data: bytes | None = None
     preview: str | None = None
+    # Optional output path (relative to the output root).  Binary plugins use
+    # this when a rename changes the on-disk file name, for example a renamed
+    # Java class or a class entry inside a jar.
+    relative_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
