@@ -1,5 +1,7 @@
 # Proteus
 
+**English** | [Русский](README.ru.md)
+
 **Modular, multi-language source obfuscation pipeline.**
 
 Proteus is an open-source reference implementation of the *single core + language
@@ -228,6 +230,18 @@ proteus gui
 
 Without installation, set `PYTHONPATH=src` (PowerShell: `$env:PYTHONPATH="src"`).
 
+The CLI is English by default so scripts and log parsers stay stable.  Pass
+`--lang ru` (before or after the subcommand) or set `PROTEUS_LANG=ru` to switch
+help, mode/plugin listings, build summaries, and pipeline log messages to
+Russian.  `proteus doctor` prints the Python, Tkinter, Node.js, .NET, and JDK
+versions it found, which is the fastest way to diagnose a missing backend:
+
+```bash
+proteus doctor
+proteus --lang ru modes
+PROTEUS_LANG=ru proteus plugins
+```
+
 Example config:
 
 ```toml
@@ -305,6 +319,8 @@ The window is split into a compact left sidebar and a right workspace.  A
 language selector in the top-right corner switches the interface between
 English and Russian; the choice is applied to static widgets in place, dynamic
 messages and dialogs, and is persisted as `ui_language` in the GUI state file.
+`proteus gui --lang ru` forces Russian for one session, and `PROTEUS_LANG=ru`
+sets the initial language when no saved choice exists.
 The sidebar holds the settings you change on every build: input, output,
 language, mode, seed, mapping path, and the **Run build** / **Dry run** actions.
 The workspace has four tabs:

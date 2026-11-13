@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from ..i18n import tr
 from ..plugins.base import Obfuscator
 from .config import Config
 from .context import TransformContext
@@ -57,7 +58,7 @@ class ObfuscationPipeline:
         sources = tuple(self._discover(plugin))
         self._check_overwrite(sources)
         self.logger.info(
-            "language=%s files=%d seed=%s passes=%s",
+            tr("language=%s files=%d seed=%s passes=%s"),
             cfg.language,
             len(sources),
             seed.master,
@@ -73,9 +74,11 @@ class ObfuscationPipeline:
                     result = self._process(plugin, unit, seed, mapping)
                     results.append(result)
                     if result.output is not None:
-                        self.logger.info("wrote %s", result.output)
+                        self.logger.info(tr("wrote %s"), result.output)
                     else:
-                        self.logger.info("validated %s (dry run)", unit.relative_path)
+                        self.logger.info(
+                            tr("validated %s (dry run)"), unit.relative_path
+                        )
                 except ProteusError as exc:
                     message = f"{unit.relative_path}: {exc}"
                     if cfg.fail_fast:
@@ -89,7 +92,7 @@ class ObfuscationPipeline:
                     target = self._safe_output_path(relative)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     self._atomic_write(target, text.encode("utf-8"))
-                    self.logger.info("wrote runtime file %s", target)
+                    self.logger.info(tr("wrote runtime file %s"), target)
 
             self._save_mapping(mapping)
             if not cfg.dry_run and cfg.validation.command and not errors:
@@ -103,7 +106,7 @@ class ObfuscationPipeline:
             try:
                 plugin.close()
             except Exception:  # pragma: no cover - defensive cleanup
-                self.logger.warning("plugin cleanup failed", exc_info=True)
+                self.logger.warning(tr("plugin cleanup failed"), exc_info=True)
 
         return PipelineResult(
             files=tuple(results),
@@ -322,7 +325,7 @@ class ObfuscationPipeline:
         if self.config.dry_run or self.config.mapping is None:
             return
         mapping.save(self.config.mapping)
-        self.logger.info("saved mapping to %s", self.config.mapping)
+        self.logger.info(tr("saved mapping to %s"), self.config.mapping)
 
     def _finalize_runtime(
         self, plugin: Obfuscator, seed: SeedMaterial, mapping: NameMapping
@@ -337,7 +340,7 @@ class ObfuscationPipeline:
         assert command is not None
         cwd = self._output_root()
         cwd.mkdir(parents=True, exist_ok=True)
-        self.logger.info("running validation command: %s", command)
+        self.logger.info(tr("running validation command: %s"), command)
         try:
             completed = subprocess.run(
                 command,

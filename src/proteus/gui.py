@@ -71,7 +71,7 @@ class _QueueHandler(logging.Handler):
 
 
 class ProteusGUI:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, *, language: str | None = None) -> None:
         self.root = root
         self.root.title("Proteus — obfuscation pipeline")
         self.root.geometry("1180x760")
@@ -90,7 +90,9 @@ class ProteusGUI:
         self._active_state: dict[str, Any] | None = None
         self._state_path = Path.home() / ".proteus" / "gui.json"
         self._state = self._load_state()
-        self._ui_language = set_language(str(self._state.get("ui_language", "en")))
+        self._ui_language = set_language(
+            language or str(self._state.get("ui_language", "en"))
+        )
         self._status_key = "Idle"
 
         self._create_variables()
@@ -1091,13 +1093,16 @@ class ProteusGUI:
     # --------------------------------------------------------------- state
 
     def _load_state(self) -> dict[str, Any]:
+        default_language = os.environ.get("PROTEUS_LANG", "en").strip().lower()
+        if default_language not in LANGUAGES:
+            default_language = "en"
         default: dict[str, Any] = {
             "version": PROFILE_VERSION,
             "profiles": {},
             "recent": [],
             "history": [],
             "last": None,
-            "ui_language": "en",
+            "ui_language": default_language,
         }
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -1137,7 +1142,7 @@ class ProteusGUI:
             "ui_language": (
                 str(raw.get("ui_language"))
                 if str(raw.get("ui_language")) in LANGUAGES
-                else "en"
+                else default_language
             ),
         }
 
@@ -2638,17 +2643,20 @@ def _float_value(
     return value
 
 
-def main() -> int:
+def main(language: str | None = None) -> int:
     try:
         root = tk.Tk()
     except tk.TclError as exc:
         print(
-            "Proteus GUI needs a graphical display and a Tk-enabled Python: "
-            f"{exc}",
+            tr(
+                "Proteus GUI needs a graphical display and a Tk-enabled Python: "
+                "{error}",
+                error=exc,
+            ),
             file=sys.stderr,
         )
         return 1
-    ProteusGUI(root)
+    ProteusGUI(root, language=language)
     root.mainloop()
     return 0
 

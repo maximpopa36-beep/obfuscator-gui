@@ -1,13 +1,13 @@
-"""Small English/Russian translation layer for the Tkinter GUI.
+"""Small English/Russian translation layer shared by the GUI and the CLI.
 
 The GUI is built once in English.  :func:`translate_widgets` walks the widget
 tree and applies the catalog below, so static labels, buttons, tabs and table
 headings switch language without rebuilding the form or losing its state.
 Dynamic strings (status text, dialogs, log lines) go through :func:`tr`.
 
-The catalog is deliberately data-only: no GUI module imports this module at
-runtime except the desktop client.  The CLI stays English, which keeps log
-parsing and automation stable.
+The CLI keeps English as its default for stable automation.  It opts into
+Russian with ``--lang ru`` or ``PROTEUS_LANG=ru``; help text, plugin/mode
+listings, summaries and pipeline log messages then use the same catalog.
 """
 
 from __future__ import annotations
@@ -342,6 +342,105 @@ _RU: dict[str, str] = {
     "Risk: {risk}": "Риск: {risk}",
     # --------------------------------------------------------------- misc UI
     "Apply to all files": "Применить ко всем файлам",
+    # ------------------------------------------------------------------- CLI
+    "Modular, multi-language source obfuscation pipeline":
+        "Модульный конвейер обфускации исходников для разных языков",
+    "run an obfuscation build": "запустить сборку обфускации",
+    "TOML config path": "путь к TOML-конфигурации",
+    "force an obfuscation preset instead of the config's mode":
+        "принудительно выбрать пресет вместо режима из конфигурации",
+    "override the master seed": "переопределить мастер-сид",
+    "override the mapping output path":
+        "переопределить путь файла соответствий",
+    "parse and transform only": "только разобрать и преобразовать",
+    "refuse to replace existing output files":
+        "не перезаписывать существующие файлы результата",
+    "continue after a per-file error and report all failures":
+        "продолжать после ошибки файла и сообщить обо всех ошибках",
+    "comma-separated pass override, e.g. rename,strings,opaque":
+        "проходы через запятую, например rename,strings,opaque",
+    "list language plugins": "показать языковые плагины",
+    "list obfuscation presets": "показать пресеты обфускации",
+    "launch the desktop GUI": "запустить настольный GUI",
+    "print environment diagnostics and exit":
+        "показать диагностику окружения и выйти",
+    "interface language": "язык интерфейса",
+    "increase verbosity (repeat for debug)":
+        "увеличить подробность (повторите для отладки)",
+    "show this help message and exit": "показать эту справку и выйти",
+    "show program's version number and exit":
+        "показать версию программы и выйти",
+    "usage:": "использование:",
+    "positional arguments:": "позиционные аргументы:",
+    "optional arguments:": "необязательные аргументы:",
+    "options:": "параметры:",
+    "passes:": "проходы:",
+    "risk:": "риск:",
+    "extensions:": "расширения:",
+    "reason:": "причина:",
+    "mode:": "режим:",
+    "seed:": "сид:",
+    "mapping:": "соответствия:",
+    "files:": "файлы:",
+    "errors:": "ошибки:",
+    "dry run: no files written": "пробный запуск: файлы не записаны",
+    "<custom>": "<свои>",
+    "<in-memory>": "<в памяти>",
+    "unsupported": "не поддерживается",
+    # ---------------------------------------------------------------- doctor
+    "Proteus environment": "Окружение Proteus",
+    "Python:": "Python:",
+    "Platform:": "Платформа:",
+    "Tkinter:": "Tkinter:",
+    "Node.js:": "Node.js:",
+    "Babel bridge:": "Мост Babel:",
+    "dotnet:": "dotnet:",
+    "C# tool:": "Инструмент C#:",
+    "Java runtime:": "Java runtime:",
+    "Java compiler:": "Компилятор Java:",
+    "not found": "не найден",
+    "not built": "не собран",
+    "not available": "недоступен",
+    "available": "доступен",
+    "Language plugins": "Языковые плагины",
+    "language 'javascript' is not supported: Node.js is not installed or is not on PATH":
+        "язык 'javascript' не поддерживается: Node.js не установлен или отсутствует в PATH",
+    "language 'javascript' is not supported: the Babel bridge or its node_modules is missing; run 'npm install' in the bridge directory or set PROTEUS_BABEL_BRIDGE":
+        "язык 'javascript' не поддерживается: мост Babel или его node_modules отсутствуют; "
+        "выполните 'npm install' в каталоге bridge или задайте PROTEUS_BABEL_BRIDGE",
+    "language 'csharp' is not supported: the .NET runtime is not installed or 'dotnet' is not on PATH":
+        "язык 'csharp' не поддерживается: .NET runtime не установлен или 'dotnet' отсутствует в PATH",
+    "language 'csharp' is not supported: the C# tool is missing; set PROTEUS_CSHARP_TOOL or install the .NET SDK":
+        "язык 'csharp' не поддерживается: инструмент C# отсутствует; задайте "
+        "PROTEUS_CSHARP_TOOL или установите .NET SDK",
+    # ------------------------------------------------------- pipeline messages
+    "language=%s files=%d seed=%s passes=%s":
+        "язык=%s файлов=%d сид=%s проходы=%s",
+    "wrote %s": "записано %s",
+    "validated %s (dry run)": "проверено %s (пробный запуск)",
+    "wrote runtime file %s": "записан служебный файл %s",
+    "saved mapping to %s": "соответствия сохранены в %s",
+    "running validation command: %s": "запуск команды проверки: %s",
+    "plugin cleanup failed": "ошибка очистки плагина",
+    # ------------------------------------------------------------ CLI errors
+    "--passes must contain at least one pass":
+        "параметр --passes должен содержать хотя бы один проход",
+    "unknown command {command!r}": "неизвестная команда {command!r}",
+    "the GUI needs Tkinter: {error}": "для GUI требуется Tkinter: {error}",
+    "cannot start the GUI: {error}": "не удалось запустить GUI: {error}",
+    "Proteus GUI needs a graphical display and a Tk-enabled Python: {error}":
+        "Proteus GUI требует графический дисплей и Python с Tk: {error}",
+    # ------------------------------------------------------ argparse messages
+    "the following arguments are required: ":
+        "обязательные аргументы не указаны: ",
+    "unrecognized arguments: ": "нераспознанные аргументы: ",
+    "invalid choice: ": "недопустимое значение: ",
+    "(choose from ": "(допустимо: ",
+    "expected one argument": "ожидается один аргумент",
+    "ambiguous option: ": "неоднозначный параметр: ",
+    " could match ": " возможные варианты: ",
+    "argument ": "аргумент ",
+    "error: ": "ошибка: ",
 }
 
 
