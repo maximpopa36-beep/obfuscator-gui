@@ -354,7 +354,28 @@ Profiles, recent configs, build history, and the last form state are stored in
 state.  On a headless machine the command exits with a clear "graphical display
 required" error instead of crashing.
 
-### 3.5 Building the executables
+### 3.5 Tauri GUI (alternative frontend)
+
+A second desktop frontend lives in [`tauri-gui/`](tauri-gui/README.md).  It is a
+Tauri v2 application (Rust + React + TypeScript + Tailwind) with the same
+build controls: Start/Stop, file and folder pickers, target language, plugin
+checkboxes, an aggressiveness slider, progress, live logs, and input/output file
+lists.  The Rust backend contains no obfuscation logic; it writes the generated
+TOML config, runs the external `ProteusCLI` with `std::process::Command`, and
+streams stdout/stderr back through Tauri events.
+
+```bash
+cd tauri-gui
+npm install
+npm run tauri:dev
+```
+
+The Tauri app is additive: the Python/Tkinter GUI remains available and
+unchanged.  See [`tauri-gui/README.md`](tauri-gui/README.md) for the IPC
+contract, progress protocol, and build requirements (Rust, MSVC Build Tools,
+and WebView2).
+
+### 3.6 Building the executables
 
 The cross-platform driver runs the Roslyn bridge build, Node bundling, tests, and
 both PyInstaller specs:
