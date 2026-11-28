@@ -10,3 +10,5 @@ bridge/node_modules/
 bridge/csharp/bin/
 bridge/csharp/obj/
 packaging/vendor/
+.env
+github.env
