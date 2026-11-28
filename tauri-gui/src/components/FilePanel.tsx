@@ -1,5 +1,6 @@
 import type { FileEntry } from "../types";
 import { formatBytes } from "../lib/config";
+import { useI18n } from "../lib/i18n";
 import { FileIcon } from "./Icons";
 
 interface FilePanelProps {
@@ -10,6 +11,7 @@ interface FilePanelProps {
 }
 
 export function FilePanel({ title, files, emptyText, loading }: FilePanelProps) {
+  const { t } = useI18n();
   return (
     <section className="card flex min-h-0 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
@@ -26,7 +28,7 @@ export function FilePanel({ title, files, emptyText, loading }: FilePanelProps) 
         {files.length === 0 ? (
           <div className="flex h-full min-h-[150px] items-center justify-center px-6 text-center">
             <p className="max-w-[260px] text-[11px] leading-5 text-muted">
-              {loading ? "Reading files…" : emptyText}
+              {loading ? t("files.reading") : emptyText}
             </p>
           </div>
         ) : (
@@ -34,13 +36,13 @@ export function FilePanel({ title, files, emptyText, loading }: FilePanelProps) 
             <thead className="sticky top-0 z-10 bg-[#f8fafc] text-[10px] uppercase tracking-[0.06em] text-muted">
               <tr>
                 <th className="w-[42%] border-b border-line px-3 py-1.5 font-semibold">
-                  Name
+                  {t("files.name")}
                 </th>
                 <th className="border-b border-line px-3 py-1.5 font-semibold">
-                  Relative path
+                  {t("files.relativePath")}
                 </th>
                 <th className="w-20 border-b border-line px-3 py-1.5 text-right font-semibold">
-                  Size
+                  {t("files.size")}
                 </th>
               </tr>
             </thead>

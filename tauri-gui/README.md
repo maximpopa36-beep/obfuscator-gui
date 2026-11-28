@@ -1,6 +1,6 @@
-# Proteus GUI — Tauri v2
+# Efrix GUI — Tauri v2
 
-Настольный GUI обфускатора на **Tauri v2 + Rust + React + TypeScript + Tailwind CSS**.
+Настольный GUI обфускатора **Efrix** на **Tauri v2 + Rust + React + TypeScript + Tailwind CSS**.
 Это отдельное приложение в `tauri-gui/`; существующий Python/Tkinter GUI
 (`src/proteus/gui.py`) не изменяется и продолжает работать через `proteus gui`.
 
@@ -17,6 +17,7 @@ Rust-бэкенд не реализует обфускацию. Он запус�
 | Элемент | Где находится |
 | --- | --- |
 | **Start / Stop** | нижняя часть левой панели |
+| Язык интерфейса | переключатель **EN / RU** в правом верхнем углу |
 | Выбор входного файла/папки | поле `Input file or directory` + `Choose file…` / `Choose folder…` |
 | Выбор выходной папки | поле `Output directory` + кнопка с иконкой папки |
 | Настройки | кнопка с шестерёнкой в заголовке панели → модальное окно |
@@ -33,6 +34,12 @@ capabilities соответствующих плагинов. Неподдерж
 Слайдер задаёт пресет (`safe`, `balanced`, `aggressive`, `maximum`), а
 включённые чекбоксы передаются в TOML как явный список `passes` и имеют
 приоритет над проходами пресета.
+
+Переключатель **EN / RU** переводит все подписи, статусы, кнопки, таблицы,
+модальное окно настроек и сообщения в логе. Выбор сохраняется в
+`localStorage` (`efrix.tauri.language.v1`); при первом запуске язык берётся из
+системных настроек. Вывод самого CLI не переводится — для него можно добавить
+`--lang ru` в **Settings → Extra CLI arguments**.
 
 ---
 
@@ -53,6 +60,7 @@ tauri-gui/
 │   ├── types.ts
 │   ├── lib/
 │   │   ├── ipc.ts              # invoke/listen-обёртки
+│   │   ├── i18n.tsx            # словари EN/RU и провайдер языка
 │   │   └── config.ts           # форма -> TOML, разбор extra args
 │   └── components/
 │       ├── Header.tsx
@@ -120,12 +128,12 @@ npm run dev
 
 CLI ищется автоматически в таком порядке:
 
-1. переменная окружения `PROTEUS_CLI`;
-2. `ProteusCLI` рядом с приложением или в ближайшем каталоге `dist/`;
+1. переменная окружения `EFRIX_CLI` (поддерживается и старая `PROTEUS_CLI`);
+2. `EfrixCLI` или `ProteusCLI` рядом с приложением или в ближайшем каталоге `dist/`;
 3. `proteus` в `PATH`.
 
 При разработке из этого репозитория находится `../dist/ProteusCLI.exe`.
-Путь можно изменить в **Settings → CLI executable**.
+Путь можно изменить в **Настройки → Исполняемый файл CLI**.
 
 ---
 
@@ -169,9 +177,9 @@ const runId = crypto.randomUUID();
 await invoke("start_obfuscation", {
   request: {
     runId,
-    program: "C:\\proteus\\dist\\ProteusCLI.exe",
-    args: ["obfuscate", "-c", "C:\\Temp\\proteus-build.toml"],
-    cwd: "C:\\proteus",
+    program: "C:\\efrix\\dist\\ProteusCLI.exe",
+    args: ["obfuscate", "-c", "C:\\Temp\\efrix-build.toml"],
+    cwd: "C:\\efrix",
     env: {},
   },
 });
@@ -201,7 +209,7 @@ Python-ядру, а Rust-бэкенд должен оставаться унив
 Файл пишется командой `save_build_config` в кэш приложения:
 
 ```text
-%LOCALAPPDATA%\com.proteus.obfuscator\builds\<run-id>.toml
+%LOCALAPPDATA%\com.efrix.obfuscator\builds\<run-id>.toml
 ```
 
 Пример содержимого:
@@ -227,7 +235,7 @@ timeout = 120
 ProteusCLI.exe obfuscate -c <config.toml> [extra args]
 ```
 
-Дополнительные аргументы из **Settings → Extra CLI arguments** добавляются в
+Дополнительные аргументы из **Настройки → Дополнительные аргументы CLI** добавляются в
 конец. Кавычки группируют один аргумент, например
 `--seed "my seed"`.
 
@@ -251,7 +259,7 @@ PROTEUS_PROGRESS 3 12
 * Разбор Python/JavaScript/Java/C# и сами преобразования — это делает
   существующее Python-ядро.
 * Генерация mapping, validation и запись результата — тоже ядро.
-* Rust не знает о TOML-схеме Proteus и не пытается командовать плагинами.
+* Rust не знает о TOML-схеме CLI и не пытается командовать плагинами.
 * Python/Tkinter GUI не удалён и не переписан.
 
 ---
@@ -269,7 +277,7 @@ PROTEUS_PROGRESS 3 12
 
 **CLI не находится**
 
-Укажите путь в **Settings → CLI executable**. Для этого репозитория это
+Укажите путь в **Настройки → Исполняемый файл CLI**. Для этого репозитория это
 `dist/ProteusCLI.exe` (от корня проекта) или `../dist/ProteusCLI.exe` из
 `tauri-gui/`.
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 
 import type { LogLine } from "../types";
+import { lineCountText, useI18n } from "../lib/i18n";
 
 interface LogPanelProps {
   lines: LogLine[];
@@ -20,6 +21,7 @@ const STREAM_LABEL: Record<LogLine["stream"], string> = {
 };
 
 export function LogPanel({ lines, running }: LogPanelProps) {
+  const { lang, t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
@@ -34,7 +36,7 @@ export function LogPanel({ lines, running }: LogPanelProps) {
     <section className="card flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
         <div className="flex items-center gap-2">
-          <h2 className="text-xs font-semibold text-ink">Log</h2>
+          <h2 className="text-xs font-semibold text-ink">{t("log.title")}</h2>
           <span
             className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
               running
@@ -47,11 +49,11 @@ export function LogPanel({ lines, running }: LogPanelProps) {
                 running ? "bg-accent soft-pulse" : "bg-slate-400"
               }`}
             />
-            {running ? "Live" : "Idle"}
+            {running ? t("log.live") : t("log.idle")}
           </span>
         </div>
         <span className="text-[10px] tabular-nums text-muted">
-          {lines.length} {lines.length === 1 ? "line" : "lines"}
+          {lineCountText(lang, lines.length)}
         </span>
       </div>
 
@@ -59,7 +61,7 @@ export function LogPanel({ lines, running }: LogPanelProps) {
         ref={containerRef}
         className="scroll-thin min-h-[140px] flex-1 overflow-auto bg-[#0f172a] p-3 font-mono text-[11px] leading-[1.65]"
         role="log"
-        aria-label="Build log"
+        aria-label={t("log.aria")}
         onScroll={() => {
           const container = containerRef.current;
           if (!container) return;
@@ -71,9 +73,7 @@ export function LogPanel({ lines, running }: LogPanelProps) {
         }}
       >
         {lines.length === 0 ? (
-          <p className="text-slate-500">
-            Log output will appear here when a build starts.
-          </p>
+          <p className="text-slate-500">{t("log.empty")}</p>
         ) : (
           lines.map((line) => (
             <div

@@ -1,4 +1,4 @@
-//! Tauri backend for the Proteus desktop GUI.
+//! Tauri backend for the Efrix desktop GUI.
 //!
 //! The backend deliberately contains no obfuscation logic.  It accepts a
 //! program, arguments and working directory from the frontend, starts the
@@ -330,21 +330,24 @@ fn save_build_config(app: AppHandle, run_id: String, contents: String) -> Result
 }
 
 /// Finds the packaged CLI without requiring the user to browse for it.
-/// Precedence: `PROTEUS_CLI`, a `ProteusCLI` next to the app or in a nearby
-/// `dist/` directory, then a `proteus` executable on PATH.
+/// Precedence: `EFRIX_CLI` / `PROTEUS_CLI`, an `EfrixCLI` / `ProteusCLI` next
+/// to the app or in a nearby `dist/` directory, then a `proteus` executable on
+/// PATH.
 #[tauri::command]
 fn default_cli_path() -> Option<String> {
-    if let Ok(explicit) = std::env::var("PROTEUS_CLI") {
-        let explicit = explicit.trim();
-        if !explicit.is_empty() {
-            return Some(explicit.to_string());
+    for variable in ["EFRIX_CLI", "PROTEUS_CLI"] {
+        if let Ok(explicit) = std::env::var(variable) {
+            let explicit = explicit.trim();
+            if !explicit.is_empty() {
+                return Some(explicit.to_string());
+            }
         }
     }
 
-    let executable_name = if cfg!(windows) {
-        "ProteusCLI.exe"
+    let executable_names = if cfg!(windows) {
+        ["EfrixCLI.exe", "ProteusCLI.exe"]
     } else {
-        "ProteusCLI"
+        ["EfrixCLI", "ProteusCLI"]
     };
 
     let mut bases: Vec<PathBuf> = Vec::new();
@@ -360,12 +363,11 @@ fn default_cli_path() -> Option<String> {
     }
 
     for base in bases {
-        for candidate in [
-            base.join("dist").join(executable_name),
-            base.join(executable_name),
-        ] {
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
+        for name in executable_names {
+            for candidate in [base.join("dist").join(name), base.join(name)] {
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
     }
@@ -521,5 +523,5 @@ fn main() {
             default_cli_path
         ])
         .run(tauri::generate_context!())
-        .expect("error while running the Proteus desktop GUI");
+        .expect("error while running the Efrix desktop GUI");
 }

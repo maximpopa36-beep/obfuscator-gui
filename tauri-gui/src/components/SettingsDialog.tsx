@@ -3,6 +3,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import type { Settings } from "../types";
 import { errorMessage } from "../lib/config";
+import { useI18n } from "../lib/i18n";
 import { CloseIcon, FolderIcon } from "./Icons";
 
 interface SettingsDialogProps {
@@ -18,6 +19,7 @@ export function SettingsDialog({
   onClose,
   onSave,
 }: SettingsDialogProps) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState<Settings>(settings);
   const [error, setError] = useState<string | null>(null);
   const programRef = useRef<HTMLInputElement>(null);
@@ -49,7 +51,7 @@ export function SettingsDialog({
       const selected = await openDialog({
         multiple: false,
         directory: false,
-        title: "Select the Proteus CLI executable",
+        title: t("dialog.selectProgram"),
       });
       if (typeof selected === "string") {
         setDraft((current) => ({ ...current, program: selected }));
@@ -64,7 +66,7 @@ export function SettingsDialog({
       const selected = await openDialog({
         multiple: false,
         directory: true,
-        title: "Select the working directory",
+        title: t("dialog.selectCwd"),
       });
       if (typeof selected === "string") {
         setDraft((current) => ({ ...current, workingDirectory: selected }));
@@ -76,7 +78,7 @@ export function SettingsDialog({
 
   const submit = () => {
     if (!draft.program.trim()) {
-      setError("Set the CLI executable before starting a build.");
+      setError(t("settings.requiredProgram"));
       programRef.current?.focus();
       return;
     }
@@ -103,17 +105,17 @@ export function SettingsDialog({
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
           <div>
             <h2 id="settings-title" className="text-sm font-semibold text-ink">
-              Settings
+              {t("settings.title")}
             </h2>
             <p className="mt-0.5 text-[11px] text-muted">
-              Connection between the GUI and the external Proteus CLI.
+              {t("settings.subtitle")}
             </p>
           </div>
           <button
             type="button"
             className="btn btn-ghost h-8 w-8 shrink-0 p-0"
             onClick={onClose}
-            aria-label="Close settings"
+            aria-label={t("settings.close")}
           >
             <CloseIcon className="h-4 w-4" />
           </button>
@@ -122,7 +124,7 @@ export function SettingsDialog({
         <div className="space-y-4 px-5 py-4">
           <div className="space-y-1.5">
             <label className="label" htmlFor="settings-program">
-              CLI executable
+              {t("settings.program")}
             </label>
             <div className="flex gap-2">
               <input
@@ -136,7 +138,7 @@ export function SettingsDialog({
                     program: event.target.value,
                   }))
                 }
-                placeholder="C:\path\to\ProteusCLI.exe"
+                placeholder={t("settings.programPlaceholder")}
                 spellCheck={false}
               />
               <button
@@ -144,19 +146,19 @@ export function SettingsDialog({
                 className="btn btn-ghost shrink-0"
                 onClick={chooseProgram}
               >
-                Browse…
+                {t("settings.browse")}
               </button>
             </div>
             <p className="text-[10px] leading-4 text-muted">
-              Defaults to the bundled <span className="font-mono">ProteusCLI</span>{" "}
-              when one is found next to the app or in{" "}
-              <span className="font-mono">../dist</span>.
+              {t("settings.programHintA")}{" "}
+              <span className="font-mono">../dist</span>{" "}
+              {t("settings.programHintB")}
             </p>
           </div>
 
           <div className="space-y-1.5">
             <label className="label" htmlFor="settings-cwd">
-              Working directory
+              {t("settings.cwd")}
             </label>
             <div className="flex gap-2">
               <input
@@ -169,15 +171,15 @@ export function SettingsDialog({
                     workingDirectory: event.target.value,
                   }))
                 }
-                placeholder="Optional — the CLI inherits the app directory"
+                placeholder={t("settings.cwdPlaceholder")}
                 spellCheck={false}
               />
               <button
                 type="button"
                 className="btn btn-ghost shrink-0"
                 onClick={chooseWorkingDirectory}
-                title="Choose working directory"
-                aria-label="Choose working directory"
+                title={t("settings.chooseCwd")}
+                aria-label={t("settings.chooseCwd")}
               >
                 <FolderIcon className="h-4 w-4" />
               </button>
@@ -186,7 +188,7 @@ export function SettingsDialog({
 
           <div className="space-y-1.5">
             <label className="label" htmlFor="settings-args">
-              Extra CLI arguments
+              {t("settings.args")}
             </label>
             <input
               id="settings-args"
@@ -198,20 +200,18 @@ export function SettingsDialog({
                   extraArguments: event.target.value,
                 }))
               }
-              placeholder='Optional — e.g. --keep-going --seed "my seed"'
+              placeholder={t("settings.argsPlaceholder")}
               spellCheck={false}
             />
             <p className="text-[10px] leading-4 text-muted">
-              Appended after{" "}
-              <span className="font-mono">obfuscate -c &lt;config.toml&gt;</span>.
-              Quotes group one argument.
+              {t("settings.argsHintA")}{" "}
+              <span className="font-mono">obfuscate -c &lt;config.toml&gt;</span>
+              . {t("settings.argsHintB")}
             </p>
           </div>
 
           <div className="rounded-lg border border-line bg-slate-50 px-3 py-2 text-[10px] leading-4 text-muted">
-            The GUI writes a TOML config to the app cache and runs the selected
-            executable. Rust only spawns the process and streams its output; it
-            never implements obfuscation itself.
+            {t("settings.info")}
           </div>
 
           {error && (
@@ -223,10 +223,10 @@ export function SettingsDialog({
 
         <div className="flex items-center justify-end gap-2 border-t border-line bg-[#f8fafc] px-5 py-3">
           <button type="button" className="btn btn-ghost" onClick={onClose}>
-            Cancel
+            {t("settings.cancel")}
           </button>
           <button type="button" className="btn btn-primary" onClick={submit}>
-            Save settings
+            {t("settings.save")}
           </button>
         </div>
       </div>

@@ -2,13 +2,13 @@ import type { ChangeEvent, CSSProperties, ReactNode } from "react";
 
 import type { Language, PassName, RunStatus } from "../types";
 import {
+  AGGRESSIVENESS_MODES,
   LANGUAGES,
-  PASS_LABELS,
   PASS_ORDER,
   languageDefinition,
   modeForAggressiveness,
-  modeLabel,
 } from "../types";
+import { useI18n } from "../lib/i18n";
 import {
   ChevronDownIcon,
   FileIcon,
@@ -49,7 +49,7 @@ function Section({
   children: ReactNode;
 }) {
   return (
-    <section className="space-y-2">
+    <section className="space-y-1.5">
       <div className="flex items-baseline justify-between gap-2">
         <span className="label">{title}</span>
         {hint && <span className="text-[10px] text-muted">{hint}</span>}
@@ -79,17 +79,22 @@ export function Sidebar({
   onStart,
   onStop,
 }: SidebarProps) {
+  const { t } = useI18n();
   const busy = status === "running" || status === "stopping";
   const definition = languageDefinition(language);
   const mode = modeForAggressiveness(aggressiveness);
+  const modeLabel = t(`mode.${mode}`);
+  const languageLabel = t(`language.${definition.id}`);
 
   return (
     <aside className="card flex min-h-0 w-[360px] shrink-0 flex-col">
       <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div>
-          <h2 className="text-sm font-semibold text-ink">Build configuration</h2>
+          <h2 className="text-sm font-semibold text-ink">
+            {t("sidebar.title")}
+          </h2>
           <p className="mt-0.5 text-[11px] text-muted">
-            External CLI adapter · no obfuscation in Rust
+            {t("sidebar.subtitle")}
           </p>
         </div>
         <button
@@ -97,25 +102,25 @@ export function Sidebar({
           className="btn btn-ghost h-8 w-8 shrink-0 p-0"
           onClick={onOpenSettings}
           disabled={busy}
-          title="Settings"
-          aria-label="Open settings"
+          title={t("sidebar.settings")}
+          aria-label={t("sidebar.openSettings")}
         >
           <SettingsIcon className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-        <Section title="Input file or directory">
+      <div className="scroll-thin min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-3">
+        <Section title={t("input.title")}>
           <input
             className="input font-mono text-[11px]"
             value={inputPath}
             onChange={(event: ChangeEvent<HTMLInputElement>) =>
               onInputPathChange(event.target.value)
             }
-            placeholder="C:\path\to\source"
+            placeholder={t("input.placeholder")}
             disabled={busy}
             spellCheck={false}
-            aria-label="Input file or directory"
+            aria-label={t("input.aria")}
           />
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -125,7 +130,7 @@ export function Sidebar({
               disabled={busy}
             >
               <FileIcon className="h-3.5 w-3.5" />
-              Choose file…
+              {t("input.file")}
             </button>
             <button
               type="button"
@@ -134,12 +139,12 @@ export function Sidebar({
               disabled={busy}
             >
               <FolderIcon className="h-3.5 w-3.5" />
-              Choose folder…
+              {t("input.folder")}
             </button>
           </div>
         </Section>
 
-        <Section title="Output directory">
+        <Section title={t("output.title")}>
           <div className="flex gap-2">
             <input
               className="input min-w-0 flex-1 font-mono text-[11px]"
@@ -147,25 +152,25 @@ export function Sidebar({
               onChange={(event: ChangeEvent<HTMLInputElement>) =>
                 onOutputPathChange(event.target.value)
               }
-              placeholder="C:\path\to\output"
+              placeholder={t("output.placeholder")}
               disabled={busy}
               spellCheck={false}
-              aria-label="Output directory"
+              aria-label={t("output.aria")}
             />
             <button
               type="button"
               className="btn btn-ghost shrink-0"
               onClick={onBrowseOutput}
               disabled={busy}
-              title="Choose output folder"
-              aria-label="Choose output folder"
+              title={t("output.choose")}
+              aria-label={t("output.choose")}
             >
               <FolderIcon className="h-4 w-4" />
             </button>
           </div>
         </Section>
 
-        <Section title="Target language">
+        <Section title={t("target.title")}>
           <div className="relative">
             <select
               className="input appearance-none pr-8"
@@ -174,11 +179,11 @@ export function Sidebar({
                 onLanguageChange(event.target.value as Language)
               }
               disabled={busy}
-              aria-label="Target language"
+              aria-label={t("target.aria")}
             >
               {LANGUAGES.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.label}
+                  {t(`language.${item.id}`)}
                 </option>
               ))}
             </select>
@@ -187,13 +192,16 @@ export function Sidebar({
         </Section>
 
         <Section
-          title="Obfuscation plugins"
-          hint={definition.extensions.map((extension) => `.${extension}`).join(" ")}
+          title={t("plugins.title")}
+          hint={definition.extensions
+            .map((extension) => `.${extension}`)
+            .join(" ")}
         >
           <div className="grid grid-cols-2 gap-2">
             {PASS_ORDER.map((pass) => {
               const supported = definition.passes.includes(pass);
-              const meta = PASS_LABELS[pass];
+              const label = t(`pass.${pass}.label`);
+              const detail = t(`pass.${pass}.detail`);
               return (
                 <label
                   key={pass}
@@ -206,8 +214,11 @@ export function Sidebar({
                   } ${busy ? "cursor-not-allowed" : "cursor-pointer"}`}
                   title={
                     supported
-                      ? meta.detail
-                      : `${meta.label} is not available for ${definition.label}`
+                      ? detail
+                      : t("plugins.unavailableFor", {
+                          plugin: label,
+                          language: languageLabel,
+                        })
                   }
                 >
                   <input
@@ -221,10 +232,10 @@ export function Sidebar({
                   />
                   <span className="min-w-0">
                     <span className="block text-[11px] font-semibold leading-4 text-ink">
-                      {meta.label}
+                      {label}
                     </span>
                     <span className="mt-0.5 block text-[9px] leading-3 text-muted">
-                      {supported ? meta.detail : "Unavailable"}
+                      {supported ? detail : t("plugins.unavailable")}
                     </span>
                   </span>
                 </label>
@@ -233,7 +244,7 @@ export function Sidebar({
           </div>
         </Section>
 
-        <Section title="Aggressiveness" hint={modeLabel(aggressiveness)}>
+        <Section title={t("aggressiveness.title")} hint={modeLabel}>
           <input
             type="range"
             className="range"
@@ -250,18 +261,18 @@ export function Sidebar({
                 "--range-progress": `${aggressiveness}%`,
               } as CSSProperties
             }
-            aria-label="Aggressiveness"
-            aria-valuetext={`${modeLabel(aggressiveness)} (${aggressiveness}%)`}
+            aria-label={t("aggressiveness.aria")}
+            aria-valuetext={`${modeLabel} (${aggressiveness}%)`}
           />
           <div className="flex justify-between text-[10px] font-medium text-muted">
-            <span>Safe</span>
-            <span>Balanced</span>
-            <span>Aggressive</span>
-            <span>Maximum</span>
+            {AGGRESSIVENESS_MODES.map((item) => (
+              <span key={item}>{t(`modeLegend.${item}`)}</span>
+            ))}
           </div>
           <p className="text-[10px] leading-4 text-muted">
-            Preset <span className="font-semibold text-ink">{mode}</span>.
-            Checked plugins override its passes.
+            {t("aggressiveness.presetPrefix")}{" "}
+            <span className="font-semibold text-ink">{modeLabel}</span>
+            {t("aggressiveness.presetSuffix")}
           </p>
         </Section>
       </div>
@@ -283,7 +294,7 @@ export function Sidebar({
             disabled={busy}
           >
             <PlayIcon className="h-3.5 w-3.5" />
-            Start
+            {t("actions.start")}
           </button>
           <button
             type="button"
@@ -292,7 +303,7 @@ export function Sidebar({
             disabled={status !== "running"}
           >
             <StopIcon className="h-3.5 w-3.5" />
-            Stop
+            {t("actions.stop")}
           </button>
         </div>
       </div>

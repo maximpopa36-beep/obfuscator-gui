@@ -19,7 +19,7 @@ function tomlString(value: string): string {
 }
 
 /**
- * The Rust backend intentionally knows nothing about the Proteus configuration
+ * The Rust backend intentionally knows nothing about the CLI configuration
  * schema.  The frontend turns the form into TOML, the backend writes it to the
  * app cache, and the external CLI consumes it with `obfuscate -c <path>`.
  */

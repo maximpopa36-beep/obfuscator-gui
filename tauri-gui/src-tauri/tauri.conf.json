@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Proteus",
+  "productName": "Efrix",
   "version": "0.1.0",
-  "identifier": "com.proteus.obfuscator",
+  "identifier": "com.efrix.obfuscator",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Proteus — obfuscation pipeline",
+        "title": "Efrix",
         "width": 1180,
         "height": 760,
         "minWidth": 940,

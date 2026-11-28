@@ -49,9 +49,9 @@ export async function saveBuildConfig(
 }
 
 /**
- * Returns the bundled `ProteusCLI` next to the app (or in `../dist` during
- * development), falling back to a `proteus` executable on PATH.  `null` means
- * the user has to pick the executable in Settings.
+ * Returns the bundled CLI next to the app (or in `../dist` during development),
+ * falling back to a `proteus` executable on PATH.  `null` means the user has to
+ * pick the executable in Settings.
  */
 export async function defaultCliPath(): Promise<string | null> {
   return invoke<string | null>("default_cli_path");

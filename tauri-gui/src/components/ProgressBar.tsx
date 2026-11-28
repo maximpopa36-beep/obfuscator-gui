@@ -1,13 +1,5 @@
 import type { RunStatus } from "../types";
-
-const STATUS_TEXT: Record<RunStatus, string> = {
-  idle: "Ready to build",
-  running: "Obfuscating",
-  stopping: "Stopping the CLI process…",
-  completed: "Build completed",
-  failed: "Build failed",
-  stopped: "Build stopped",
-};
+import { fileCountText, useI18n } from "../lib/i18n";
 
 interface ProgressBarProps {
   status: RunStatus;
@@ -15,6 +7,7 @@ interface ProgressBarProps {
 }
 
 export function ProgressBar({ status, progress }: ProgressBarProps) {
+  const { lang, t } = useI18n();
   const running = status === "running" || status === "stopping";
   const indeterminate = running && !progress;
   const percent =
@@ -26,22 +19,22 @@ export function ProgressBar({ status, progress }: ProgressBarProps) {
 
   const detail =
     progress && progress.total > 0
-      ? `${progress.current} / ${progress.total} files`
+      ? fileCountText(lang, progress.current, progress.total)
       : running
-        ? "Waiting for the CLI…"
+        ? t("progress.waiting")
         : status === "completed"
-          ? "All files written"
-          : "No active build";
+          ? t("progress.written")
+          : t("progress.none");
 
   return (
-    <section className="card shrink-0 px-4 py-3" aria-label="Build progress">
+    <section className="card shrink-0 px-4 py-3" aria-label={t("progress.aria")}>
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2">
           {running && (
             <span className="h-1.5 w-1.5 rounded-full bg-accent soft-pulse" />
           )}
           <span className="text-xs font-semibold text-ink">
-            {STATUS_TEXT[status]}
+            {t(`progress.${status}`)}
           </span>
         </div>
         <span className="text-[11px] tabular-nums text-muted">{detail}</span>
@@ -53,7 +46,11 @@ export function ProgressBar({ status, progress }: ProgressBarProps) {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={indeterminate ? undefined : percent}
-        aria-label={indeterminate ? "Build in progress" : `Build ${percent}%`}
+        aria-label={
+          indeterminate
+            ? t("progress.indeterminate")
+            : t("progress.percent", { percent })
+        }
       >
         <div
           className={`h-full rounded-full bg-accent transition-[width] duration-300 ease-out ${

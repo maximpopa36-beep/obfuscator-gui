@@ -14,6 +14,7 @@ import {
   errorMessage,
   makeRunId,
 } from "./lib/config";
+import { useI18n } from "./lib/i18n";
 import {
   defaultCliPath,
   isTauri,
@@ -42,7 +43,8 @@ import {
 } from "./types";
 
 const MAX_LOG_LINES = 5000;
-const SETTINGS_KEY = "proteus.tauri.settings.v1";
+const SETTINGS_KEY = "efrix.tauri.settings.v1";
+const LEGACY_SETTINGS_KEY = "proteus.tauri.settings.v1";
 
 const DEFAULT_SETTINGS: Settings = {
   program: "",
@@ -59,7 +61,9 @@ const DEFAULT_PASSES: Record<PassName, boolean> = {
 
 function loadSettings(): Settings {
   try {
-    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    const raw =
+      window.localStorage.getItem(SETTINGS_KEY) ??
+      window.localStorage.getItem(LEGACY_SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<Settings>;
     return {
@@ -97,6 +101,7 @@ function firstPath(value: string | string[] | null): string | null {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const [inputPath, setInputPath] = useState("");
   const [outputPath, setOutputPath] = useState("");
   const [language, setLanguage] = useState<Language>("python");
@@ -158,11 +163,7 @@ export default function App() {
     if (!isTauri()) {
       if (!warnedAboutBridge.current) {
         warnedAboutBridge.current = true;
-        appendLine(
-          "system",
-          "Tauri bridge is unavailable. Open the window with `npm run tauri:dev` instead of a plain browser.",
-          "warn",
-        );
+        appendLine("system", t("app.bridgeWarning"), "warn");
       }
       return;
     }
@@ -181,7 +182,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [appendLine]);
+  }, [appendLine, t]);
 
   // --------------------------------------------------------------- events
   useEffect(() => {
@@ -215,10 +216,10 @@ export default function App() {
                   payload.code === null ? "unknown" : String(payload.code);
                 appendLine(
                   "system",
-                  `CLI process exited with code ${code}.`,
+                  t("app.exitCode", { code }),
                   "error",
                 );
-                setError("The CLI process failed. See the log for details.");
+                setError(t("app.failed"));
               }
               setRefreshTick((value) => value + 1);
             }),
@@ -242,7 +243,7 @@ export default function App() {
       } catch (reason) {
         appendLine(
           "system",
-          `Cannot subscribe to backend events: ${errorMessage(reason)}`,
+          t("app.subscribeError", { message: errorMessage(reason) }),
           "error",
         );
       }
@@ -252,7 +253,7 @@ export default function App() {
       disposed = true;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [appendLine]);
+  }, [appendLine, t]);
 
   // -------------------------------------------------------------- file lists
   useEffect(() => {
@@ -315,13 +316,13 @@ export default function App() {
       const selected = await open({
         multiple: false,
         directory: false,
-        title: "Select an input file",
+        title: t("dialog.selectInputFile"),
         filters: [
           {
-            name: definition.label,
+            name: t(`language.${definition.id}`),
             extensions: definition.extensions,
           },
-          { name: "All files", extensions: ["*"] },
+          { name: t("dialog.allFiles"), extensions: ["*"] },
         ],
       });
       const path = firstPath(selected);
@@ -329,35 +330,35 @@ export default function App() {
     } catch (reason) {
       appendLine("system", errorMessage(reason), "error");
     }
-  }, [appendLine, definition]);
+  }, [appendLine, definition, t]);
 
   const chooseInputFolder = useCallback(async () => {
     try {
       const selected = await open({
         multiple: false,
         directory: true,
-        title: "Select an input directory",
+        title: t("dialog.selectInputDir"),
       });
       const path = firstPath(selected);
       if (path) setInputPath(path);
     } catch (reason) {
       appendLine("system", errorMessage(reason), "error");
     }
-  }, [appendLine]);
+  }, [appendLine, t]);
 
   const chooseOutputFolder = useCallback(async () => {
     try {
       const selected = await open({
         multiple: false,
         directory: true,
-        title: "Select an output directory",
+        title: t("dialog.selectOutputDir"),
       });
       const path = firstPath(selected);
       if (path) setOutputPath(path);
     } catch (reason) {
       appendLine("system", errorMessage(reason), "error");
     }
-  }, [appendLine]);
+  }, [appendLine, t]);
 
   const handleLanguageChange = useCallback((next: Language) => {
     const nextDefinition = languageDefinition(next);
@@ -390,23 +391,23 @@ export default function App() {
     setError(null);
 
     if (!input) {
-      setError("Choose an input file or directory.");
+      setError(t("app.errInput"));
       return;
     }
     if (!output) {
-      setError("Choose an output directory.");
+      setError(t("app.errOutput"));
       return;
     }
     if (input === output) {
-      setError("Input and output must differ.");
+      setError(t("app.errSame"));
       return;
     }
     if (selectedPasses.length === 0) {
-      setError("Enable at least one obfuscation plugin.");
+      setError(t("app.errNoPlugins"));
       return;
     }
     if (!settings.program.trim()) {
-      setError("Set the CLI executable in Settings.");
+      setError(t("app.errNoProgram"));
       setSettingsOpen(true);
       return;
     }
@@ -418,7 +419,7 @@ export default function App() {
     setProgress(null);
     setLogs([]);
     lineIdRef.current = 1;
-    appendLine("system", "Preparing the build configuration…");
+    appendLine("system", t("app.preparing"));
 
     try {
       const config = buildConfig({
@@ -429,12 +430,14 @@ export default function App() {
         passes: selectedPasses,
       });
       const configPath = await saveBuildConfig(runId, config);
-      appendLine("system", `Configuration written to ${configPath}`);
+      appendLine("system", t("app.configWritten", { path: configPath }));
 
       const args = buildCliArguments(configPath, settings.extraArguments);
       appendLine(
         "system",
-        `Starting ${settings.program.trim()} ${args.join(" ")}`,
+        t("app.starting", {
+          command: `${settings.program.trim()} ${args.join(" ")}`,
+        }),
       );
 
       await startObfuscation({
@@ -460,6 +463,7 @@ export default function App() {
     outputPath,
     selectedPasses,
     settings,
+    t,
   ]);
 
   const handleStop = useCallback(async () => {
@@ -467,22 +471,18 @@ export default function App() {
     if (!runId) return;
     stoppedRef.current = true;
     setStatus("stopping");
-    appendLine("system", "Stopping the CLI process…");
+    appendLine("system", t("app.stopping"));
     try {
       const stopped = await stopObfuscation(runId);
       if (!stopped) {
-        appendLine(
-          "system",
-          "The CLI process had already exited.",
-          "warn",
-        );
+        appendLine("system", t("app.alreadyExited"), "warn");
       }
     } catch (reason) {
       stoppedRef.current = false;
       setStatus("running");
       appendLine("system", errorMessage(reason), "error");
     }
-  }, [appendLine]);
+  }, [appendLine, t]);
 
   const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
@@ -492,9 +492,9 @@ export default function App() {
       saveSettings(next);
       setSettingsOpen(false);
       setError(null);
-      appendLine("system", "Settings saved.");
+      appendLine("system", t("app.settingsSaved"));
     },
-    [appendLine],
+    [appendLine, t],
   );
 
   return (
@@ -528,23 +528,23 @@ export default function App() {
 
           <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
             <FilePanel
-              title="Input files"
+              title={t("files.inputTitle")}
               files={inputFiles}
               loading={inputLoading}
               emptyText={
                 inputPath.trim()
-                  ? "No files found in this location."
-                  : "Choose an input file or directory to list the source files."
+                  ? t("files.noneInput")
+                  : t("files.emptyInput")
               }
             />
             <FilePanel
-              title="Output files"
+              title={t("files.outputTitle")}
               files={outputFiles}
               loading={outputLoading}
               emptyText={
                 outputPath.trim()
-                  ? "No generated files yet."
-                  : "Choose an output directory to list the generated files."
+                  ? t("files.noneOutput")
+                  : t("files.emptyOutput")
               }
             />
           </div>

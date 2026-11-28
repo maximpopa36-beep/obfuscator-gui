@@ -64,7 +64,6 @@ export interface LogLine {
 
 export interface LanguageDefinition {
   id: Language;
-  label: string;
   extensions: string[];
   passes: PassName[];
 }
@@ -76,47 +75,24 @@ export const PASS_ORDER: PassName[] = [
   "flatten",
 ];
 
-export const PASS_LABELS: Record<PassName, { label: string; detail: string }> = {
-  rename: {
-    label: "Rename identifiers",
-    detail: "Locals and parameters",
-  },
-  strings: {
-    label: "Encrypt strings",
-    detail: "Chunked payloads",
-  },
-  opaque: {
-    label: "Opaque predicates",
-    detail: "Always-true branches",
-  },
-  flatten: {
-    label: "Flatten control flow",
-    detail: "Dispatcher blocks",
-  },
-};
-
 export const LANGUAGES: LanguageDefinition[] = [
   {
     id: "python",
-    label: "Python",
     extensions: ["py"],
     passes: ["rename", "strings", "opaque", "flatten"],
   },
   {
     id: "javascript",
-    label: "JavaScript / TypeScript",
     extensions: ["js", "mjs", "cjs", "jsx", "ts", "tsx"],
     passes: ["rename", "strings", "opaque", "flatten"],
   },
   {
     id: "java",
-    label: "Java bytecode",
     extensions: ["class", "jar"],
     passes: ["rename"],
   },
   {
     id: "csharp",
-    label: "C#",
     extensions: ["cs", "dll", "exe"],
     passes: ["rename"],
   },
@@ -128,16 +104,11 @@ export function languageDefinition(language: Language): LanguageDefinition {
 
 export type AggressivenessMode = "safe" | "balanced" | "aggressive" | "maximum";
 
-export interface ModeDefinition {
-  id: AggressivenessMode;
-  label: string;
-}
-
-export const MODES: ModeDefinition[] = [
-  { id: "safe", label: "Safe" },
-  { id: "balanced", label: "Balanced" },
-  { id: "aggressive", label: "Aggressive" },
-  { id: "maximum", label: "Maximum" },
+export const AGGRESSIVENESS_MODES: AggressivenessMode[] = [
+  "safe",
+  "balanced",
+  "aggressive",
+  "maximum",
 ];
 
 export function modeForAggressiveness(value: number): AggressivenessMode {
@@ -145,9 +116,4 @@ export function modeForAggressiveness(value: number): AggressivenessMode {
   if (value <= 50) return "balanced";
   if (value <= 75) return "aggressive";
   return "maximum";
-}
-
-export function modeLabel(value: number): string {
-  const mode = modeForAggressiveness(value);
-  return MODES.find((item) => item.id === mode)?.label ?? "Balanced";
 }

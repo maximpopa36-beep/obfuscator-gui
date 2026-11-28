@@ -354,15 +354,16 @@ Profiles, recent configs, build history, and the last form state are stored in
 state.  On a headless machine the command exits with a clear "graphical display
 required" error instead of crashing.
 
-### 3.5 Tauri GUI (alternative frontend)
+### 3.5 Efrix (Tauri GUI)
 
-A second desktop frontend lives in [`tauri-gui/`](tauri-gui/README.md).  It is a
-Tauri v2 application (Rust + React + TypeScript + Tailwind) with the same
+A second desktop frontend, **Efrix**, lives in [`tauri-gui/`](tauri-gui/README.md).
+It is a Tauri v2 application (Rust + React + TypeScript + Tailwind) with the same
 build controls: Start/Stop, file and folder pickers, target language, plugin
 checkboxes, an aggressiveness slider, progress, live logs, and input/output file
-lists.  The Rust backend contains no obfuscation logic; it writes the generated
-TOML config, runs the external `ProteusCLI` with `std::process::Command`, and
-streams stdout/stderr back through Tauri events.
+lists.  An EN/RU switch in the top-right corner translates the whole interface
+and remembers the choice.  The Rust backend contains no obfuscation logic; it
+writes the generated TOML config, runs the external `ProteusCLI` with
+`std::process::Command`, and streams stdout/stderr back through Tauri events.
 
 ```bash
 cd tauri-gui
