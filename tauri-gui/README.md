@@ -1,8 +1,10 @@
-# Efrix GUI — Tauri v2
+# 🖥️ Efrix GUI — Tauri v2
 
 Настольный GUI обфускатора **Efrix** на **Tauri v2 + Rust + React + TypeScript + Tailwind CSS**.
 Это отдельное приложение в `tauri-gui/`; существующий Python/Tkinter GUI
 (`src/proteus/gui.py`) не изменяется и продолжает работать через `proteus gui`.
+
+> ⭐ **Понравился Efrix? Поставьте звезду [основному репозиторию](https://github.com/maximpopa36-beep/obfuscator-gui) — это лучшая поддержка проекта!** 🚀
 
 Rust-бэкенд не реализует обфускацию. Он запускает внешний CLI через
 `std::process::Command`, передаёт ему аргументы и транслирует `stdout`/`stderr`

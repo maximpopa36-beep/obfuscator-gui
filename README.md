@@ -1,8 +1,11 @@
-# Proteus
+# 🧬 Proteus
 
 **English** | [Русский](README.ru.md)
 
-**Modular, multi-language source obfuscation pipeline.**
+**⚙️ Modular, multi-language source obfuscation pipeline.**
+
+> ⭐ **If this project is useful to you, please give it a star — it helps others
+> find the repo and keeps development going!** 🚀
 
 Proteus is an open-source reference implementation of the *single core + language
 plugins* architecture.  The core never tries to parse every language with one
