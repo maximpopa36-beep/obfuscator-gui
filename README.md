@@ -7,6 +7,10 @@
 > ⭐ **If this project is useful to you, please give it a star — it helps others
 > find the repo and keeps development going!** 🚀
 
+> 🚀 **Just want to run it?** A ready-to-run Windows build is included: download
+> the repo and launch `Efrix.lnk` (or `Efrix/Efrix.exe`) — no compiler, Python,
+> or package manager needed.
+
 Proteus is an open-source reference implementation of the *single core + language
 plugins* architecture.  The core never tries to parse every language with one
 grammar.  It owns configuration, deterministic seeds, identifier mappings, file
