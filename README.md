@@ -7,9 +7,10 @@
 > ⭐ **If this project is useful to you, please give it a star — it helps others
 > find the repo and keeps development going!** 🚀
 
-> 🚀 **Just want to run it?** A ready-to-run Windows build is included: download
-> the repo and launch `Efrix.lnk` (or `Efrix/Efrix.exe`) — no compiler, Python,
-> or package manager needed.
+> 🚀 **Just want to run it?** Grab the Windows installer from the
+> [Releases page](https://github.com/maximpopa36-beep/obfuscator-gui/releases/latest)
+> — it installs Efrix and creates desktop and Start Menu shortcuts.  Prefer a
+> portable copy? Download the repo and launch `Efrix.lnk` (or `Efrix/Efrix.exe`).
 
 Proteus is an open-source reference implementation of the *single core + language
 plugins* architecture.  The core never tries to parse every language with one
@@ -372,10 +373,12 @@ and remembers the choice.  The Rust backend contains no obfuscation logic; it
 writes the generated TOML config, runs the external `ProteusCLI` with
 `std::process::Command`, and streams stdout/stderr back through Tauri events.
 
-**Ready to run (Windows x64).**  No compiler, Python, or package manager is
-needed: the prebuilt GUI and its obfuscation engine ship in [`Efrix/`](Efrix).
-Double-click `Efrix.lnk` in the project root, or run `Efrix/Efrix.exe`
-directly.  The folder also contains a short `README.txt`.
+**Ready to run (Windows x64).**  Download the installer from the
+[Releases page](https://github.com/maximpopa36-beep/obfuscator-gui/releases/latest)
+— it installs the GUI together with the obfuscation engine and creates desktop
+and Start Menu shortcuts.  No compiler, Python, or package manager is needed.
+A portable copy also ships in [`Efrix/`](Efrix): double-click `Efrix.lnk` in the
+project root, or run `Efrix/Efrix.exe` directly.
 
 ```bash
 cd tauri-gui
