@@ -153,6 +153,11 @@ Mapping — секрет сборки: экспорт нужен для отла
 `std::process::Command` и транслирует `stdout`/`stderr` во фронтенд через
 Tauri events.
 
+**Готово к запуску (Windows x64).** Компилятор, Python и пакетные менеджеры не
+нужны: собранный GUI и движок обфускации лежат в [`Efrix/`](Efrix). Дважды
+щёлкните `Efrix.lnk` в корне проекта или запустите `Efrix/Efrix.exe`. В папке
+есть короткая инструкция `README.txt`.
+
 ```bash
 cd tauri-gui
 npm install

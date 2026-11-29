@@ -368,6 +368,11 @@ and remembers the choice.  The Rust backend contains no obfuscation logic; it
 writes the generated TOML config, runs the external `ProteusCLI` with
 `std::process::Command`, and streams stdout/stderr back through Tauri events.
 
+**Ready to run (Windows x64).**  No compiler, Python, or package manager is
+needed: the prebuilt GUI and its obfuscation engine ship in [`Efrix/`](Efrix).
+Double-click `Efrix.lnk` in the project root, or run `Efrix/Efrix.exe`
+directly.  The folder also contains a short `README.txt`.
+
 ```bash
 cd tauri-gui
 npm install
